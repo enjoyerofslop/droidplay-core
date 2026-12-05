@@ -1918,6 +1918,7 @@ def main(argv):
     if want and not derived and not (a.push_only or a.update_shaders) and run_time_missing(g, want, g.words('shader_versions') or [pkg_ver], ex, nsp_dir, env):
         raise BuildError(run_time_stop(g, want, g.get('name', '') or g.id))   # before the NSZ decompression and the extraction (Three Houses: 47 s and more, then the split's table difference)
     fam = unpack(fam)
+    have = bi.nsp_versions(fam)   # refresh update paths after NSZ/XCZ decompression (have was built from the pre-unpack fam above)
     global _work; _work = work
     ex.mkdir(parents=True, exist_ok=True); (work / 'tmp').mkdir(exist_ok=True)
     env.update(DM_GAME=g.id, DM_ROOT=str(work), WORK=str(work / 'tmp'), DM_TARGET='android', PYTHONUTF8='1')   # the tools' text files in UTF-8 on Windows too (its default is the ANSI code page)
