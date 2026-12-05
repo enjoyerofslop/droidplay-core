@@ -324,7 +324,7 @@ public class PackCheck { public static void main(String[] a) throws Exception {
         self.assertFalse((stage / 'spv').exists()); self.assertIn(ba.SPV_ZIP, listed); self.assertLess(len(listed), 100)   # the APK's entries: a handful, not 65,600
         with zipfile.ZipFile(stage / ba.SPV_ZIP) as z:
             infos = z.infolist()
-            self.assertEqual(len(infos), 65_600); self.assertTrue(all(i.compress_type == zipfile.ZIP_STORED for i in infos))
+            self.assertEqual(len(infos), 65_600); self.assertTrue(all(i.compress_type == zipfile.ZIP_DEFLATED for i in infos))
             self.assertEqual(z.read('0000000000000003.z.spv'), (3).to_bytes(4, 'little'))
 
     def test_too_many_files_is_named(self):   # the files the APK must carry, past the entry limit even with the shaders packed
