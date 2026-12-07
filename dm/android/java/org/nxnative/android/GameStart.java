@@ -104,7 +104,7 @@ public class GameStart extends Activity {
         try (OutputStream o = new FileOutputStream(mark)) { o.write(stamp.getBytes(StandardCharsets.UTF_8)); }
     }
 
-    // A ZIP read as a stream (the packer's spv.zip: stored entries, their sizes in the local headers) → its files under dst, which a name may not leave; → how many.
+    // A ZIP read as a stream (the packer's spv.zip: stored or deflated entries) → its files under dst, which a name may not leave; → how many.
     // Pure Java, so a JVM runs it against the packer's ZIP (dm/tools/tests/test_android_cli.py). count, when given, hears every 2,000 files
     interface Count { void at(int files); }
     static int unzip(InputStream in, File dst, byte[] buf, Count count) throws IOException {
