@@ -344,6 +344,32 @@ public class PackCheck { public static void main(String[] a) throws Exception {
         m = bapk.zip64_message('x.apk', zipfile.LargeZipFile('Zipfile size would require ZIP64 extensions'), writing)
         self.assertIn('passed 2 GiB (492,500,937 bytes written)', m); self.assertNotIn('65,535', m)
 
+    def test_spv_zip_single_entry_guard_below_planning_cap(self):
+        # Planning checks the staged total against GAME_APP_LIMIT (1,984 MiB), while CPython's non-ZIP64 writer checks
+        # each entry against file_size * 1.05 > ZIP64_LIMIT (~1,950.5 MiB) before copying bytes (PR #565 review).
+        import io
+        import zipfile
+        spec = importlib.util.spec_from_file_location('build_apk', REPO / 'dm/android/tools/build_apk.py'); assert spec and spec.loader
+        bapk = importlib.util.module_from_spec(spec); spec.loader.exec_module(bapk)
+        per_entry_limit = int(zipfile.ZIP64_LIMIT / 1.05)   # ~1,950.5 MiB
+        spv_bytes = 1960 * MB
+        parts = {'code': 10 * MB, 'shaders': spv_bytes, 'font': 5 * MB, 'the rest': 1 * MB}   # 1,976 MiB < 1,984 MiB
+        self.assertGreater(spv_bytes, per_entry_limit)
+        self.assertLess(sum(parts.values()), ba.GAME_APP_LIMIT)
+        # Planner accepts the staged total (RomFS goes beside, mandatory assets stay under GAME_APP_LIMIT).
+        self.assertEqual(ba.game_app_plan(parts, 0, 1 << 30, False), (False, True))
+        # Outer non-ZIP64 APK writer accepts a stored spv.zip right at the per-entry guard, but rejects 1,960 MiB.
+        arc = f'assets/game/{ba.SPV_ZIP}'
+        with zipfile.ZipFile(io.BytesIO(), 'w', zipfile.ZIP_DEFLATED, allowZip64=False) as z:
+            ok = zipfile.ZipInfo(arc); ok.compress_type = zipfile.ZIP_STORED; ok.file_size = per_entry_limit
+            with z.open(ok, 'w'): pass
+            over = zipfile.ZipInfo(arc); over.compress_type = zipfile.ZIP_STORED; over.file_size = spv_bytes
+            with self.assertRaises(zipfile.LargeZipFile) as e:
+                z.open(over, 'w')
+        self.assertIn('Filesize', str(e.exception))
+        m = bapk.zip64_message('x.apk', e.exception, [arc, spv_bytes, 10, 16 * MB])
+        self.assertIn('passed 2 GiB', m); self.assertIn(f'{arc} ({spv_bytes:,} bytes)', m)
+
     @unittest.skipUnless(JDK and ANDROID_JAR, 'needs a JDK (JAVA_HOME, or javac on PATH) and the Android SDK (ANDROID_HOME, or the Mac\'s default)')
     def test_gamestart_unpacks_the_packers_shaders(self):   # GameStart.unzip, run on a JVM, over the script's spv.zip, and a name that leaves the folder refused
         import zipfile
