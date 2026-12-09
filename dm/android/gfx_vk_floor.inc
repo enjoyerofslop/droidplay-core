@@ -7,6 +7,12 @@
 // process's /dev/kgsl-3d* descriptors (the driver's own, found in /proc/self/fd) and the ioctl. The rule reaches the GMU only while the context is registered with it (after
 // its first submission, again after the GPU slept), so it is sent again every 30 presents. Written after BananaNative's vka_dev.c (MIT, Banana Native contributors), which does
 // this through VK_QCOM_queue_perf_hint or this ioctl; neither the S25 Edge's nor the Fold 8's driver lists the extension. No root: the constraint is the process's own contexts'.
+#ifdef DM_WINDOWS_X64
+static void fl_before_device(void) {}
+static void fl_device_made(void) {}
+static void fl_poll(uint64_t presents) { (void)presents; }
+static void fl_stats(void) {}
+#else
 #include <dirent.h>
 #include <sys/ioctl.h>
 #include "gpu_floor.h"
@@ -48,3 +54,4 @@ static void fl_device_made(void) {   // the one line a report shows: taken, refu
 }
 static void fl_poll(uint64_t presents) { if (g_fl.n && presents % 30 == 0) gf_apply(&g_fl, fl_set); }
 static void fl_stats(void) { if (g_fl.n) LOG("[vk] GPU clock floor (DM_VK_GPU_FLOOR=%d): %llu constraints sent, %llu refused (cumulative)", g_fl.pct, (unsigned long long)g_fl.sent, (unsigned long long)g_fl.refused); }
+#endif

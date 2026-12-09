@@ -104,6 +104,25 @@ static int32_t lzd_compressor(const uint8_t *c, int64_t cl) {
 }
 static int64_t lzd_run(const void *c, int64_t cl, void *r, int64_t rl, void *scratch, int64_t scratch_n) {
     int32_t comp = lzd_compressor(c, cl); if (comp < 0) return -1;
+#ifdef DM_X64
+    int64_t need = (int32_t)dm_x64_call2((const void *)g_lzd.size, (uint64_t)(uint32_t)comp, (uint64_t)rl);
+    void *mem = scratch, *own = NULL;
+    if (need <= 0) return -1;
+    if (need + 64 > scratch_n) { if (!(own = malloc((size_t)need + 64))) return -1; mem = own; }
+    void *dec = (void *)(uintptr_t)dm_x64_call4((const void *)g_lzd.create, (uint64_t)(uint32_t)comp, (uint64_t)rl, (uint64_t)(uintptr_t)mem, (uint64_t)(need + 64));
+    if (!dec) { free(own); return -1; }
+    int64_t pos = 0, cpos = 0;
+    while (pos < rl) {
+        int32_t out[4] = {0};
+        uint64_t ga[12] = {(uint64_t)(uintptr_t)dec, (uint64_t)(uintptr_t)out, (uint64_t)(uintptr_t)r, (uint64_t)pos,
+                           (uint64_t)rl, (uint64_t)(rl - pos), (uint64_t)(uintptr_t)((const uint8_t *)c + cpos), (uint64_t)(cl - cpos),
+                           1, 0, 0, 3};
+        if (!(int32_t)dm_x64_call_n((const void *)g_lzd.some, ga, 12) || (out[0] <= 0 && out[1] <= 0)) break;
+        pos += out[0]; cpos += out[1];
+    }
+    dm_x64_call1((const void *)g_lzd.destroy, (uint64_t)(uintptr_t)dec); free(own);
+    return pos;
+#else
     int64_t need = g_lzd.size(comp, rl); void *mem = scratch, *own = NULL;
     if (need <= 0) return -1;
     if (need + 64 > scratch_n) { if (!(own = malloc((size_t)need + 64))) return -1; mem = own; }
@@ -117,6 +136,7 @@ static int64_t lzd_run(const void *c, int64_t cl, void *r, int64_t rl, void *scr
     }
     g_lzd.destroy(dec); free(own);
     return pos;
+#endif
 }
 
 // OodleLZ_Decompress(compBuf, compBufSize, rawBuf, rawLen, fuzzSafe, checkCRC, verbosity, decBufBase, decBufSize, fpCallback, callbackUserData, decoderMemory, decoderMemorySize, threadPhase).
@@ -138,9 +158,16 @@ static void dec_find(const char *mode) {
     die("%s: no main module", mode);
 }
 static int64_t dec_run(const void *c, int64_t cl, void *r, int64_t rl, void *scratch, int64_t scratch_n) {
+#ifdef DM_X64
+    if (g_dec.lz5) return cl > INT32_MAX || rl > INT32_MAX ? -1 : (int32_t)dm_x64_call4((const void *)g_dec.lz5, (uint64_t)(uintptr_t)c, (uint64_t)(uintptr_t)r, (uint64_t)(uint32_t)cl, (uint64_t)(uint32_t)rl);
+    if (!g_dec.oodle) return lzd_run(c, cl, r, rl, scratch, scratch_n);
+    uint64_t ga[14] = {(uint64_t)(uintptr_t)c, (uint64_t)cl, (uint64_t)(uintptr_t)r, (uint64_t)rl, 1, 0, 0, 0, 0, 0, 0, (uint64_t)(uintptr_t)scratch, (uint64_t)scratch_n, 3};
+    return (int64_t)dm_x64_call_n((const void *)g_dec.oodle, ga, 14);
+#else
     if (g_dec.lz5) return cl > INT32_MAX || rl > INT32_MAX ? -1 : g_dec.lz5(c, r, (int32_t)cl, (int32_t)rl);
     if (!g_dec.oodle) return lzd_run(c, cl, r, rl, scratch, scratch_n);
     return g_dec.oodle(c, cl, r, rl, 1, 0, 0, NULL, 0, NULL, NULL, scratch, scratch_n, 3);   // fuzz safe, no CRC check, silent, unthreaded
+#endif
 }
 
 static uint32_t rd32(FILE *f) { uint32_t v = 0; if (fread(&v, 4, 1, f) != 1) die("DM_OODLE_JOB: the job file ends early"); return v; }
