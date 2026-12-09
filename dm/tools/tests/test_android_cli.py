@@ -1259,5 +1259,61 @@ class Update(unittest.TestCase):   # dm/android/desktop/update.py, the desktop a
         self.assertEqual(upd.how(dict(r, setup=None), app / 'core', {}), (None, None))   # a release without its Setup: the release's page
 
 
+class StandardFontWindowsCjk(Base):
+    @staticmethod
+    def _make_ttf(path: Path, is_hinted: bool, has_cjk: bool) -> Path:
+        from fontTools.fontBuilder import FontBuilder
+        from fontTools.pens.ttGlyphPen import TTGlyphPen
+        from fontTools.ttLib import newTable
+        fb = FontBuilder(1000, isTTF=True)
+        fb.setupGlyphOrder(['.notdef', 'A'])
+        cmap = {0x41: 'A', **({cp: 'A' for cp in ba.CJK_PROBE_CODEPOINTS} if has_cjk else {})}
+        fb.setupCharacterMap(cmap)
+        pen = TTGlyphPen(None); pen.moveTo((0, 0)); pen.lineTo((500, 0)); pen.lineTo((500, 700)); pen.closePath()
+        fb.setupGlyf({'.notdef': TTGlyphPen(None).glyph(), 'A': pen.glyph()})
+        fb.setupHorizontalMetrics({'.notdef': (500, 0), 'A': (500, 0)})
+        fb.setupHorizontalHeader(ascent=800, descent=-200)
+        fb.setupNameTable({'familyName': 'TestFont', 'styleName': 'Regular'})
+        fb.setupOS2(); fb.setupPost()
+        if is_hinted:
+            for tag in ('fpgm', 'prep'):
+                t = newTable(tag); t.decompile(b'\x00', fb.font); fb.font[tag] = t
+        fb.save(path)
+        return path
+
+    def test_windows_cjk_fonts_precede_latin_only_arial(self):
+        self.assertLess(ba.STANDARD_FONTS.index(r'C:\Windows\Fonts\msyh.ttc'), ba.STANDARD_FONTS.index(r'C:\Windows\Fonts\arial.ttf'))
+        self.assertLess(ba.STANDARD_FONTS.index(r'C:\Windows\Fonts\Deng.ttf'), ba.STANDARD_FONTS.index(r'C:\Windows\Fonts\arial.ttf'))
+        self.assertLess(ba.STANDARD_FONTS.index(r'C:\Windows\Fonts\simhei.ttf'), ba.STANDARD_FONTS.index(r'C:\Windows\Fonts\arial.ttf'))
+
+    def test_standard_font_extracts_hinted_cjk_ttc_and_upgrades_stale_latin_ttf(self):
+        from fontTools.ttLib import TTCollection, TTFont
+        unhinted = self._make_ttf(self.tmp / 'unhinted.ttf', False, True)
+        latin = self._make_ttf(self.tmp / 'arial.ttf', True, False)
+        cjk_face = self._make_ttf(self.tmp / 'msyh_face0.ttf', True, True)
+        ttc_path = self.tmp / 'msyh.ttc'
+        ttc = TTCollection(); ttc.fonts = [TTFont(cjk_face), TTFont(latin)]; ttc.save(ttc_path)
+
+        font_dir = self.tmp / 'font'; font_dir.mkdir()
+        shutil.copyfile(latin, font_dir / 'standard.ttf')   # stale Latin-only standard.ttf from an earlier build
+        self.assertEqual(ba._inspect_ttf(font_dir / 'standard.ttf'), (True, False))
+
+        with mock.patch.dict(os.environ, {}, clear=False), mock.patch.object(ba, 'STANDARD_FONTS', [str(unhinted), str(ttc_path), str(latin)]):
+            os.environ.pop('STD_FONT', None)
+            ba.standard_font(font_dir)
+            self.assertEqual(ba._inspect_ttf(font_dir / 'standard.ttf'), (True, True))
+            mtime = (font_dir / 'standard.ttf').stat().st_mtime_ns
+            ba.standard_font(font_dir)   # already hinted + CJK: not rewritten on repeat runs
+            self.assertEqual((font_dir / 'standard.ttf').stat().st_mtime_ns, mtime)
+
+        # Explicit STD_FONT pointing to another .ttc overrides existing standard.ttf
+        other_face = self._make_ttf(self.tmp / 'latin_face0.ttf', True, False)
+        other_ttc = self.tmp / 'other.ttc'
+        ttc2 = TTCollection(); ttc2.fonts = [TTFont(other_face)]; ttc2.save(other_ttc)
+        with mock.patch.dict(os.environ, {'STD_FONT': str(other_ttc)}):
+            ba.standard_font(font_dir)
+            self.assertEqual(ba._inspect_ttf(font_dir / 'standard.ttf'), (True, False))
+
+
 if __name__ == '__main__':
     unittest.main()
