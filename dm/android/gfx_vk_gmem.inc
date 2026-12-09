@@ -41,8 +41,13 @@ typedef struct { VkStructureType sType; void *pNext; VkBool32 memoryMapPlaced, m
 typedef struct { VkStructureType sType; void *pNext; VkDeviceSize minPlacedMemoryMapAlignment; } VkPhysicalDeviceMapMemoryPlacedPropertiesEXT;
 typedef struct { VkStructureType sType; const void *pNext; void *pPlacedAddress; } VkMemoryMapPlacedInfoEXT;
 #endif
+#ifdef DM_WINDOWS_X64
+typedef struct AHardwareBuffer AHardwareBuffer;
+static inline void AHardwareBuffer_release(AHardwareBuffer *b) { (void)b; }
+#else
 #include <android/hardware_buffer.h>
 #include <sys/socket.h>
+#endif
 #ifndef MADV_POPULATE_READ
 #define MADV_POPULATE_READ 22
 #endif
@@ -59,7 +64,9 @@ typedef struct { uintptr_t lo, hi; const void *pool; VkDeviceMemory m; VkBuffer 
 static void gm_np_made(void); static uint32_t gm_np_slot(VkBuffer b, VkDeviceSize n); static void gm_np_free(uint32_t s); static void gm_np_stat(void);   // gfx_vk_gmem_noptr.inc
 static int g_gm_on;   // the device has a route (gm_feat_take, gm_device_made); gm_on also asks gm_game
 static int g_gm_mode, g_gm_has_placed, g_gm_has_ahb;   // the route: 1 placed maps, 2 AHardwareBuffers; what the device offers
+#ifndef DM_WINDOWS_X64
 static PFN_vkGetAndroidHardwareBufferPropertiesANDROID g_gm_ahbp;
+#endif
 static PFN_vkMapMemory2KHR g_gm_map2; static PFN_vkUnmapMemory2KHR g_gm_unmap2; static PFN_vkGetBufferDeviceAddressKHR g_gm_bda;
 static VkPhysicalDeviceBufferDeviceAddressFeaturesKHR g_gm_bdq; static VkPhysicalDeviceMapMemoryPlacedFeaturesEXT g_gm_mpq;   // what the device offers
 static VkPhysicalDeviceBufferDeviceAddressFeaturesKHR g_gm_bde; static VkPhysicalDeviceMapMemoryPlacedFeaturesEXT g_gm_mpe;   // what it is made with
@@ -78,6 +85,9 @@ static int gm_store_wait(void) { static int v = -1; if (v < 0) { const char *e =
 static int gm_env(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_VK_RAW_GMEM"); v = e && *e == '1'; } return v; }
 static int gm_game(void) { return gm_env(); }   // (the game's own choice, through its android_defaults.txt)
 static int gm_want(const VkExtensionProperties *e, uint32_t n) {
+#ifdef DM_WINDOWS_X64
+    (void)e; (void)n; return 0;
+#else
     if (!gm_env()) return 0;
     { const char *a = getenv("DM_VK_RAW_GMEM_ANYGPU"); uint32_t v = g_vk.props.vendorID;   // 0x5143 Qualcomm, 0x144d Samsung, 0x13b5 Arm
       if (v != 0x5143 && v != 0x144d && v != 0x13b5 && !(a && *a == '1')) {
@@ -89,6 +99,7 @@ static int gm_want(const VkExtensionProperties *e, uint32_t n) {
     const char *gf = getenv("DM_GUEST_FILE"); if (ok && gf && *gf == '1') { LOG("[RED] [vk] raw global memory: off with DM_GUEST_FILE=1 (a placed pool would replace a virtual pool's alias of its pages)"); return 0; }
     if (!ok) LOG("[RED] [vk] raw global memory: DM_VK_RAW_GMEM=1, but this GPU lacks VK_KHR_buffer_device_address, or both VK_EXT_map_memory_placed and VK_ANDROID_external_memory_android_hardware_buffer: raw loads read 0");
     return ok;
+#endif
 }
 static void *gm_feat_query(void *next) {   // into vkGetPhysicalDeviceFeatures2's chain
     g_gm_bdq = (VkPhysicalDeviceBufferDeviceAddressFeaturesKHR){.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES_KHR, .pNext = next};
@@ -121,8 +132,12 @@ static const char *gm_cap_str(void) { static char b[96]; snprintf(b, sizeof b, "
 static void gm_device_made(void) {   // the device has the extensions: their entry points, the allocation limits and the memory type a pool's pages take
     g_gm_map2 = (PFN_vkMapMemory2KHR)vkGetDeviceProcAddr(g_vk.dev, "vkMapMemory2KHR"); g_gm_unmap2 = (PFN_vkUnmapMemory2KHR)vkGetDeviceProcAddr(g_vk.dev, "vkUnmapMemory2KHR");
     g_gm_bda = (PFN_vkGetBufferDeviceAddressKHR)vkGetDeviceProcAddr(g_vk.dev, "vkGetBufferDeviceAddressKHR");
+#ifdef DM_WINDOWS_X64
+    if (!g_gm_bda || !g_gm_map2 || !g_gm_unmap2) { LOG("[RED] [vk] raw global memory: the extensions' entry points are missing: off"); return; }
+#else
     g_gm_ahbp = (PFN_vkGetAndroidHardwareBufferPropertiesANDROID)vkGetDeviceProcAddr(g_vk.dev, "vkGetAndroidHardwareBufferPropertiesANDROID");
     if (!g_gm_bda || (g_gm_mode == 1 ? !g_gm_map2 || !g_gm_unmap2 : !g_gm_ahbp)) { LOG("[RED] [vk] raw global memory: the extensions' entry points are missing: off"); return; }
+#endif
     VkPhysicalDeviceMapMemoryPlacedPropertiesEXT pp = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAP_MEMORY_PLACED_PROPERTIES_EXT};
     VkPhysicalDeviceMaintenance3Properties m3 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_3_PROPERTIES, .pNext = &pp};
     VkPhysicalDeviceProperties2 p2 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &m3}; vkGetPhysicalDeviceProperties2(g_vk.pd, &p2);
@@ -225,6 +240,9 @@ static int gm_place1(uintptr_t lo, size_t n, gm_seg *s) {   // [lo, lo + n) as o
         t_gn.what = 9; t_gn.mbs = 16.0 / ((gm_now() - r0) / 1e9) + (double)(sum & 0); t_gn.ms = dt / 1e6; }
     return 1;
 }
+#ifdef DM_WINDOWS_X64
+static int gm_place1_ahb(uintptr_t lo, size_t n, gm_seg *s) { (void)lo; (void)n; (void)s; return 0; }
+#else
 // The AHardwareBuffer route: the dma-buf of a BLOB buffer, which AHardwareBuffer_sendHandleToUnixSocket passes as the first descriptor of its native handle (the public way to it)
 static int gm_ahb_fd(AHardwareBuffer *b) {
     int sv[2], fd = -1; if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sv)) return -1;
@@ -283,6 +301,7 @@ static int gm_place1_ahb(uintptr_t lo, size_t n, gm_seg *s) {   // as gm_place1,
         t_gn.what = 9; t_gn.mbs = 16.0 / ((gm_now() - r0) / 1e9) + (double)(sum & 0); t_gn.ms = dt / 1e6; }
     return 1;
 }
+#endif
 static void gm_note_log(const gm_note *g) {   // t_gn, outside the swap
     switch (g->what) {
     case 1: LOG("[RED] [vk] raw global memory: vkCreateBuffer of %zu bytes failed: the pool at %#lx stays anonymous", g->n, (unsigned long)g->lo); break;
@@ -378,10 +397,18 @@ static int gm_seg_giveback(const gm_seg *s) {
         VkMemoryUnmapInfoKHR ui = {.sType = VK_STRUCTURE_TYPE_MEMORY_UNMAP_INFO_KHR, .flags = g_gm_mpq.memoryUnmapReserve ? VK_MEMORY_UNMAP_RESERVE_BIT_EXT : 0, .memory = s->m};
         g_gm_unmap2(g_vk.dev, &ui);
         vkDestroyBuffer(g_vk.dev, s->b, NULL); vkFreeMemory(g_vk.dev, s->m, NULL); }
+#ifdef DM_WINDOWS_X64
+    {
+        void *a = mmap((void *)s->lo, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+        if (a != (void *)s->lo) die("raw global memory: pool memory %#lx+%#zx could not be given back (errno %d)", (unsigned long)s->lo, len, errno);
+        memcpy(a, t, len); munmap(t, len);
+    }
+#else
     if (mremap(t, len, len, MREMAP_MAYMOVE | MREMAP_FIXED, (void *)s->lo) != (void *)s->lo) {
         void *a = mmap((void *)s->lo, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
         if (a != (void *)s->lo) die("raw global memory: pool memory %#lx+%#zx could not be given back (errno %d)", (unsigned long)s->lo, len, errno);
         memcpy(a, t, len); munmap(t, len); }
+#endif
     if (s->ahb) { vkDestroyBuffer(g_vk.dev, s->b, NULL); vkFreeMemory(g_vk.dev, s->m, NULL); AHardwareBuffer_release(s->ahb); }   // the mapping is ours: the pages replaced it first
     gm_np_free(s->slot); free(s->rd);
     g_gm_given++;
