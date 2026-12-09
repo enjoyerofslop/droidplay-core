@@ -2,7 +2,9 @@
 // The host has no nvdrv: the SDK aborts when the decoder thread opens the device. Extractor::SetDataSource returns 0x1000 (the same code the SDK returns when it has no implementation object); Engage's Unity demuxes WebM itself and does not use it.
 // The host takes over Decoder (below; VP8 / VP9 are decoded with libvpx, H.264 with VideoToolbox in hle_movie_avc.c, Vorbis audio with stb_vorbis): Engage's movies are 103 VP9 WebM files under RomFS/Data/StreamingAssets/Movie (2.7 GB, no audio track), and the game does not go on until the opening movie S01F has played.
 #include "hle.h"
+#ifdef __aarch64__
 #include <arm_neon.h>
+#endif
 #include <mach/mach.h>
 #include <pthread.h>
 #include <stdatomic.h>
@@ -129,6 +131,38 @@ static void *buffer_getter(const char *const_name, const char *mutable_name) {
     if (!p) die("movie: missing SDK symbol %s or %s", const_name, mutable_name);
     return p;
 }
+#ifdef DM_X64
+static struct {
+    void *signal, *set_data, *set_range, *data, *cap, *set_i32, *set_rect, *find_i32, *find_buf, *size, *nvn_sync;
+} G_raw;
+static void x64_g_signal(void *ev) { dm_x64_call1(G_raw.signal, (uint64_t)(uintptr_t)ev); }
+static void x64_g_set_data(void *buf, void *data, size_t cap) { dm_x64_call3(G_raw.set_data, (uint64_t)(uintptr_t)buf, (uint64_t)(uintptr_t)data, (uint64_t)cap); }
+static void x64_g_set_range(void *buf, int off, int size) { dm_x64_call3(G_raw.set_range, (uint64_t)(uintptr_t)buf, (uint64_t)(uint32_t)off, (uint64_t)(uint32_t)size); }
+static void *x64_g_data(const void *buf) { return (void *)(uintptr_t)dm_x64_call1(G_raw.data, (uint64_t)(uintptr_t)buf); }
+static size_t x64_g_cap(const void *buf) { return (size_t)dm_x64_call1(G_raw.cap, (uint64_t)(uintptr_t)buf); }
+static void x64_g_set_i32(void *md, const char *k, int v) { dm_x64_call3(G_raw.set_i32, (uint64_t)(uintptr_t)md, (uint64_t)(uintptr_t)k, (uint64_t)(uint32_t)v); }
+static void x64_g_set_rect(void *md, const char *k, int l, int t, int r, int b) { dm_x64_call6(G_raw.set_rect, (uint64_t)(uintptr_t)md, (uint64_t)(uintptr_t)k, (uint64_t)(uint32_t)l, (uint64_t)(uint32_t)t, (uint64_t)(uint32_t)r, (uint64_t)(uint32_t)b); }
+static int x64_g_find_i32(const void *md, const char *k, int *v) { return (int)dm_x64_call3(G_raw.find_i32, (uint64_t)(uintptr_t)md, (uint64_t)(uintptr_t)k, (uint64_t)(uintptr_t)v); }
+static int x64_g_find_buf(const void *md, const char *k, void **buf) { return (int)dm_x64_call3(G_raw.find_buf, (uint64_t)(uintptr_t)md, (uint64_t)(uintptr_t)k, (uint64_t)(uintptr_t)buf); }
+static size_t x64_g_size(const void *buf) { return (size_t)dm_x64_call1(G_raw.size, (uint64_t)(uintptr_t)buf); }
+static void *x64_g_nvn_sync(const void *buf) { return G_raw.nvn_sync ? (void *)(uintptr_t)dm_x64_call1(G_raw.nvn_sync, (uint64_t)(uintptr_t)buf) : NULL; }
+static void md_syms(void) {
+    if (G.signal) return;
+    G_raw.set_data = msym("_ZN5movie6Buffer18SetDataAndCapacityEPvm");
+    G_raw.set_range = msym("_ZN5movie6Buffer8SetRangeEii");
+    G_raw.data = buffer_getter("_ZNK5movie6Buffer4DataEv", "_ZN5movie6Buffer4DataEv");
+    G_raw.cap = buffer_getter("_ZNK5movie6Buffer8CapacityEv", "_ZN5movie6Buffer8CapacityEv");
+    G_raw.set_i32 = msym("_ZN5movie9MediaData8SetInt32EPKci");
+    G_raw.set_rect = msym("_ZN5movie9MediaData7SetRectEPKciiii");
+    G_raw.find_i32 = msym("_ZNK5movie9MediaData9FindInt32EPKcPi");
+    G_raw.find_buf = msym("_ZNK5movie9MediaData10FindBufferEPKcPPNS_6BufferE");
+    G_raw.size = buffer_getter("_ZNK5movie6Buffer4SizeEv", "_ZN5movie6Buffer4SizeEv");
+    G_raw.signal = msym("_ZN2nn2os11SignalEventEPNS0_9EventTypeE");
+    G.set_data = x64_g_set_data; G.set_range = x64_g_set_range; G.data = x64_g_data; G.cap = x64_g_cap;
+    G.set_i32 = x64_g_set_i32; G.set_rect = x64_g_set_rect; G.find_i32 = x64_g_find_i32;
+    G.find_buf = x64_g_find_buf; G.size = x64_g_size; G.signal = x64_g_signal;
+}
+#else
 static void md_syms(void) {
     if (G.signal) return;
     G.set_data = msym("_ZN5movie6Buffer18SetDataAndCapacityEPvm");
@@ -142,6 +176,7 @@ static void md_syms(void) {
     G.size = buffer_getter("_ZNK5movie6Buffer4SizeEv", "_ZN5movie6Buffer4SizeEv");
     G.signal = msym("_ZN2nn2os11SignalEventEPNS0_9EventTypeE");
 }
+#endif
 static mdec_t *md_of(void **self) { return self ? (mdec_t *)self[1] : NULL; }
 // An EventType pointer that can be signalled: 8-byte aligned and readable (vm_read_overwrite fails instead of faulting)
 static int ev_ok(const void *p) {
@@ -250,7 +285,9 @@ void md_nv12(const vpx_image_t *im, uint8_t *dst, int w, int h) {
         const uint8_t *u = im->planes[1] + (size_t)y * im->stride[1], *v = im->planes[2] + (size_t)y * im->stride[2];
         uint8_t *o = dst + (size_t)w * h + (size_t)y * w;
         int x = 0;
+#ifdef __aarch64__
         for (; x + 16 <= cw2; x += 16) { uint8x16x2_t t = { { vld1q_u8(u + x), vld1q_u8(v + x) } }; vst2q_u8(o + 2 * x, t); }
+#endif
         for (; x < cw2 && 2 * x + 1 < w; x++) { o[2 * x] = u[x]; o[2 * x + 1] = v[x]; }
     }
 }
@@ -647,7 +684,12 @@ HLE_FORCE("_ZN5movie7DecoderD1Ev", "movie decoder destructor (complete object): 
 HLE_FORCE("_ZN5movie7DecoderD0Ev", "movie decoder deleting destructor: frees the host object, then the object with operator delete", void, h_movie_DecD0, void **self) {
     md_free(self);
     static void (*del)(void *); if (!del) del = (void (*)(void *))guest_sym("_ZdlPv");
+#ifdef DM_X64
+    if (del) dm_x64_call1((const void *)del, (uint64_t)(uintptr_t)self);
+    else LOG("[RED] movie: no operator delete in the game; the decoder object is not freed");
+#else
     if (del) del(self); else LOG("[RED] movie: no operator delete in the game; the decoder object is not freed");
+#endif
 }
 
 HLE_FORCE("_ZN5movie7Decoder9ConfigureEPNS_9MediaDataE", "movie decoder configure", int, h_movie_Configure, void **self, void *md) {
@@ -874,7 +916,11 @@ static int md_rendered(mdec_t *d, int i) {
 }
 static int md_out_tex(mdec_t *d, int i, void *buf) {
     // SDK 4's Buffer has no sync object (Dark Souls Remastered's subsdk0 exports no GetNvnSync): the game reads the texture once GetOutputBuffer returns, which the CPU write already satisfies
+#ifdef DM_X64
+    static int sync_looked; if (!sync_looked) { G_raw.nvn_sync = guest_sym("_ZNK5movie6Buffer10GetNvnSyncEv"); G.nvn_sync = G_raw.nvn_sync ? x64_g_nvn_sync : NULL; sync_looked = 1; }
+#else
     static int sync_looked; if (!sync_looked) { G.nvn_sync = guest_sym("_ZNK5movie6Buffer10GetNvnSyncEv"); sync_looked = 1; }
+#endif
     uint8_t *p = G.data(buf); size_t cap = G.cap(buf);
     if (!p || cap < 8) { LOG("[RED] movie: client buffer in native-texture mode is %zu bytes, needs 8 (a texture object)", cap); return 0x100b; }
     void *tex = p; int tw = 0, th = 0, f = nvn_host_write_texture(tex, NULL, 0, 0, 0, &tw, &th);

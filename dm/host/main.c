@@ -22,6 +22,21 @@ static void guest_main(void) {
     uint32_t hmain = svc_thread_main_init();   // Main thread handle: x0 of nnosInitialize (stored in an sdk global, used by ThreadManagerImplByHorizon); x1 = pointer to the argument area
     // Copy Start step by step: _init_libc1 = __nnmusl_init_locks (initializes the stdio etc. locks as recursive locks; skipping it self-deadlocks on nested locking in putc) + __init_ssp.
     // The three callbacks passed in by rtld: A only sets an rtld flag (skipped), B = each module's DT_INIT (before nnMain), C = destructors (not done)
+#ifdef DM_X64
+    dm_x64_call0(req("_init_libc0"));
+    LOG(">>> nnosInitialize"); dm_x64_call2(req("nnosInitialize"), hmain, 0);
+    dm_x64_call0(req("_init_libc1"));
+    LOG(">>> nninitInitializeSdkModule"); dm_x64_call0(req("nninitInitializeSdkModule"));
+    dm_x64_call1(req("_ZN2nn2os11SetHostArgcEi"), (uint64_t)g_argc);
+    dm_x64_call1(req("_ZN2nn2os11SetHostArgvEPPc"), (uint64_t)(uintptr_t)g_argv);
+    LOG(">>> nninitStartup"); dm_x64_call0(req("nninitStartup"));
+    dm_x64_call0(req("_init_libc2"));
+    run_module_inits();
+    { void dm_guest_spawn_selftest(void); dm_guest_spawn_selftest(); }
+    { void dm_oodle_serve_maybe(int); dm_oodle_serve_maybe(1); }
+    { void dm_oodle_job_maybe(void); dm_oodle_job_maybe(); }
+    LOG(">>> nnMain"); dm_x64_call0(req("nnMain"));
+#else
     ((fn0)req("_init_libc0"))();
     LOG(">>> nnosInitialize"); ((fn2)req("nnosInitialize"))(hmain, 0);
     ((fn0)req("_init_libc1"))();
@@ -37,6 +52,7 @@ static void guest_main(void) {
     { void dm_oodle_serve_maybe(int); dm_oodle_serve_maybe(1); }   // DM_OODLE_SERVE with a decoder that needs the game's malloc (LZ5, hle_oodle.c)
     { void dm_oodle_job_maybe(void); dm_oodle_job_maybe(); }   // DM_OODLE_JOB: decode a job file with the game's own Oodle and exit (hle_oodle.c, for the offline shader tools)
     LOG(">>> nnMain"); ((fn0)req("nnMain"))();
+#endif
     LOG("nnMain returned");
 }
 
@@ -117,7 +133,7 @@ static void host_preload(int argc, char **argv) {
 #ifdef __APPLE__
         CFBundleRef b = CFBundleGetMainBundle(); CFTypeRef c = b ? CFBundleGetValueForInfoDictionaryKey(b, CFSTR("DMCommit")) : NULL;
         if (c && CFGetTypeID(c) == CFStringGetTypeID()) CFStringGetCString((CFStringRef)c, cs, sizeof cs, kCFStringEncodingUTF8);
-#elif defined(__ANDROID__)   // no Info.plist: the commit and version the host library was built from (dm/android/build_stamp.c)
+#elif defined(__ANDROID__) || defined(DM_X64)   // no Info.plist: the commit and version the host library was built from (build_stamp.h)
         { const char *dm_build_commit(void); snprintf(cs, sizeof cs, "%s", dm_build_commit()); }
 #endif
         LOG("build: commit %s, shader chain %s, profile %s", cs, DMSH_CHAIN, DM_GAME_ID);

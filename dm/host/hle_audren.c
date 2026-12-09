@@ -82,7 +82,12 @@ static size_t ar_service_work_size(const uint8_t *p) {
 HLE_FORCE("_ZN2nn5audio30GetAudioRendererWorkBufferSizeERKNS0_22AudioRendererParameterE", "renderer work buffer: DSP service budget, with extra local CPU backend storage supplied by the host",
           size_t, h_ar_WorkSize, const uint8_t *param) {
     static size_t (*orig)(const uint8_t *); if (!orig) orig = gsym("_ZN2nn5audio30GetAudioRendererWorkBufferSizeERKNS0_22AudioRendererParameterE");
-    uint8_t p[P_SIZE]; cpu_manual(p, param); size_t n = orig(p);
+    uint8_t p[P_SIZE]; cpu_manual(p, param);
+#ifdef DM_X64
+    size_t n = (size_t)dm_x64_call1((const void *)orig, (uint64_t)(uintptr_t)p);
+#else
+    size_t n = orig(p);
+#endif
     size_t service = *(int32_t *)(param + P_DEVICE) == 0 ? ar_service_work_size(p) : 0;
     size_t guest_n = service ? service : n;
     { static int once; if (!once++) LOG("audren: work buffer guest %#zx, local CPU/manual renderer %#zx", guest_n, n); }
@@ -164,7 +169,15 @@ static void render_main(void *arg) {
         uint32_t h = atomic_load(&a->cq_head);
         if (h != atomic_load(&a->cq_tail)) { ar_step(a, AR_ST_QUEUED); src = a->cq[h % CQ]; got = a->cq_n[h % CQ]; atomic_store(&a->cq_head, h + 1); cq_popped(a); }   // play queued catch-up output first
         else if (audio_ahead(a)) { src = NULL; got = 0; }   // DM_AUDIO_PACE=game: silence instead of the next frame while the audio is ahead of the game
-        else { ar_step(a, AR_ST_EXEC); a->frame_n = 0; exec(a->handle[0], a->handle[1]); src = a->frame; got = a->frame_n; }   // SDK: generate commands → CPU processing (output taken in the host takeover) → signal the game's renderer event
+        else {
+            ar_step(a, AR_ST_EXEC); a->frame_n = 0;
+#ifdef DM_X64
+            dm_x64_call2((const void *)exec, (uint64_t)(uintptr_t)a->handle[0], (uint64_t)(uintptr_t)a->handle[1]);
+#else
+            exec(a->handle[0], a->handle[1]);
+#endif
+            src = a->frame; got = a->frame_n;
+        }   // SDK: generate commands → CPU processing (output taken in the host takeover) → signal the game's renderer event
         int n = got ? got : 240;
         gbuf *b = free_list[--nfree];
         if (got) memcpy(b->ptr, src, (size_t)n * 4); else memset(b->ptr, 0, (size_t)n * 4);
@@ -210,7 +223,13 @@ static Result ar_open(void **handle, void *ev, const uint8_t *param, void *work,
     static Result (*orig_ev)(void **, void *, const uint8_t *, void *, size_t), (*orig)(void **, const uint8_t *, void *, size_t);
     if (!orig_ev) orig_ev = gsym("_ZN2nn5audio17OpenAudioRendererEPNS0_19AudioRendererHandleEPNS_2os11SystemEventERKNS0_22AudioRendererParameterEPvm");
     if (!orig) orig = gsym("_ZN2nn5audio17OpenAudioRendererEPNS0_19AudioRendererHandleERKNS0_22AudioRendererParameterEPvm");
-    if (t_in_open) return orig(handle, param, work, sz);
+    if (t_in_open) {
+#ifdef DM_X64
+        return (Result)dm_x64_call4((const void *)orig, (uint64_t)(uintptr_t)handle, (uint64_t)(uintptr_t)param, (uint64_t)(uintptr_t)work, (uint64_t)sz);
+#else
+        return orig(handle, param, work, sz);
+#endif
+    }
     uint8_t p[P_SIZE]; cpu_manual(p, param);
     LOG("audren: OpenAudioRenderer%s rate %d samples per frame %d mix buffers %d submixes %d voices %d sinks %d effects %d splitters %d (original device %d mode %d → CPU / manual) work buffer %p+%#zx",
         ev ? "" : " (no event)", *(int32_t *)param, *(int32_t *)(param + 4), *(int32_t *)(param + 8), *(int32_t *)(param + 0xc), *(int32_t *)(param + 0x10), *(int32_t *)(param + 0x14),
@@ -220,11 +239,20 @@ static Result ar_open(void **handle, void *ev, const uint8_t *param, void *work,
     void *owned = NULL;
     if (*(int32_t *)(param + P_DEVICE) == 0 && work && !((uintptr_t)work & (WORK_PAGE - 1)) && sz >= WORK_PAGE && !(sz & (WORK_PAGE - 1))) {
         size_t (*size)(const uint8_t *) = gsym("_ZN2nn5audio30GetAudioRendererWorkBufferSizeERKNS0_22AudioRendererParameterE");
+#ifdef DM_X64
+        size_t need = (size_t)dm_x64_call1((const void *)size, (uint64_t)(uintptr_t)p);
+#else
         size_t need = size(p);
+#endif
         size_t service = ar_service_work_size(p), guest_need = service ? service : need;
         if (sz < guest_need) { LOG("[RED] audren: work buffer %#zx is smaller than the service requirement %#zx", sz, guest_need); return RES_FAIL; }
         if (need > sz) {
+#ifdef _WIN32
+            owned = _aligned_malloc(need, WORK_PAGE);
+            if (!owned) { LOG("[RED] audren: cannot allocate local renderer work buffer %#zx", need); return RES_FAIL; }
+#else
             if (posix_memalign(&owned, WORK_PAGE, need)) { LOG("[RED] audren: cannot allocate local renderer work buffer %#zx", need); return RES_FAIL; }
+#endif
             memset(owned, 0, need); work = owned; sz = need;
             LOG("audren: host backs local renderer work buffer %p+%#zx", work, sz);
         }
@@ -232,8 +260,20 @@ static Result ar_open(void **handle, void *ev, const uint8_t *param, void *work,
     // A game that opens a CPU renderer itself gets the SDK's contract: the SDK keeps its event, as on Horizon. The nested open (t_in_open) gets the outer open's event
     void *sev = ev && *(int32_t *)(param + P_DEVICE) == 0 ? rev_take() : NULL;
     if (ev && *(int32_t *)(param + P_DEVICE) == 0 && !sev) LOG("[RED] audren: all renderer events in use: the SDK keeps the game's event, which must then outlive the renderer");
-    t_in_open = 1; Result r = ev ? orig_ev(handle, sev ? sev : ev, p, work, sz) : orig(handle, p, work, sz); t_in_open = 0;
+    t_in_open = 1;
+#ifdef DM_X64
+    Result r = ev
+        ? (Result)dm_x64_call5((const void *)orig_ev, (uint64_t)(uintptr_t)handle, (uint64_t)(uintptr_t)(sev ? sev : ev), (uint64_t)(uintptr_t)p, (uint64_t)(uintptr_t)work, (uint64_t)sz)
+        : (Result)dm_x64_call4((const void *)orig, (uint64_t)(uintptr_t)handle, (uint64_t)(uintptr_t)p, (uint64_t)(uintptr_t)work, (uint64_t)sz);
+#else
+    Result r = ev ? orig_ev(handle, sev ? sev : ev, p, work, sz) : orig(handle, p, work, sz);
+#endif
+    t_in_open = 0;
+#ifdef _WIN32
+    if (r) { _aligned_free(owned); rev_set(sev, NULL); LOG("[RED] audren: SDK OpenAudioRenderer failed %#x", r); return r; }
+#else
     if (r) { free(owned); rev_set(sev, NULL); LOG("[RED] audren: SDK OpenAudioRenderer failed %#x", r); return r; }
+#endif
     if (owned) objmap_put(handle[0], owned);   // Close releases it only after the render thread and the SDK have finished with it
     // The renderer event as the service gives it. With the DSP service (device 0, what the game asked for) OpenAudioRenderer attaches the service's kernel event (auto-clear,
     // AttachReadableHandleToSystemEvent); with CPU + manual it creates a local one instead (CreateSystemEvent(ev, AutoClear, false), SDK 4: sdk+0x190b6c). A signal of a local
@@ -243,6 +283,17 @@ static Result ar_open(void **handle, void *ev, const uint8_t *param, void *work,
     // readable handle, managed by the game as the service's copied handle is: the game may destroy or reuse its object at any time, and the renderer never touches it again
     if (ev && *(int32_t *)(param + P_DEVICE) == 0) {
         static void (*destroy)(void *); if (!destroy) destroy = gsym("_ZN2nn2os18DestroySystemEventEPNS0_15SystemEventTypeE");
+#ifdef DM_X64
+        if (sev) {
+            static void (*attach)(void *, uint32_t, int, int); static uint32_t (*getr)(const void *);
+            if (!attach) { attach = gsym("_ZN2nn2os33AttachReadableHandleToSystemEventEPNS0_15SystemEventTypeEjbNS0_14EventClearModeE");
+                           getr = gsym("_ZN2nn2os30GetReadableHandleOfSystemEventEPKNS0_15SystemEventTypeE"); }
+            dm_x64_call1((const void *)destroy, (uint64_t)(uintptr_t)sev); hle_bind_system_event(sev, 1);
+            uint32_t rh = (uint32_t)dm_x64_call1((const void *)getr, (uint64_t)(uintptr_t)sev);
+            dm_x64_call4((const void *)attach, (uint64_t)(uintptr_t)ev, (uint64_t)hle_dup_readable_handle(rh), 1, 1);
+            rev_set(sev, handle[0]);
+        } else { dm_x64_call1((const void *)destroy, (uint64_t)(uintptr_t)ev); hle_bind_system_event(ev, 1); }
+#else
         if (sev) {
             static void (*attach)(void *, uint32_t, int, int); static uint32_t (*getr)(const void *);
             if (!attach) { attach = gsym("_ZN2nn2os33AttachReadableHandleToSystemEventEPNS0_15SystemEventTypeEjbNS0_14EventClearModeE");
@@ -251,6 +302,7 @@ static Result ar_open(void **handle, void *ev, const uint8_t *param, void *work,
             attach(ev, hle_dup_readable_handle(getr(sev)), 1, 1);   // managed (the game's DestroySystemEvent closes its copy), EventClearMode_AutoClear
             rev_set(sev, handle[0]);
         } else { destroy(ev); hle_bind_system_event(ev, 1); }   // no free renderer event: the earlier behaviour, which needs the game's object to live
+#endif
     }
     module_t *m = module_of(ra);
     pthread_mutex_lock(&g_ar_mu);
@@ -268,9 +320,9 @@ static Result ar_open(void **handle, void *ev, const uint8_t *param, void *work,
     return r;
 }
 HLE_FORCE("_ZN2nn5audio17OpenAudioRendererEPNS0_19AudioRendererHandleEPNS_2os11SystemEventERKNS0_22AudioRendererParameterEPvm", "open the renderer (with event): CPU rendering + manual execution, the host starts a render thread",
-          Result, h_ar_Open, void **handle, void *ev, const uint8_t *param, void *work, size_t sz) { return ar_open(handle, ev, param, work, sz, __builtin_return_address(0)); }
+          Result, h_ar_Open, void **handle, void *ev, const uint8_t *param, void *work, size_t sz) { return ar_open(handle, ev, param, work, sz, DM_CALLER()); }
 HLE_FORCE("_ZN2nn5audio17OpenAudioRendererEPNS0_19AudioRendererHandleERKNS0_22AudioRendererParameterEPvm", "open the renderer (no event): CPU rendering + manual execution, the host starts a render thread",
-          Result, h_ar_Open0, void **handle, const uint8_t *param, void *work, size_t sz) { return ar_open(handle, NULL, param, work, sz, __builtin_return_address(0)); }
+          Result, h_ar_Open0, void **handle, const uint8_t *param, void *work, size_t sz) { return ar_open(handle, NULL, param, work, sz, DM_CALLER()); }
 HLE_FORCE("_ZN2nn5audio18CloseAudioRendererENS0_19AudioRendererHandleE", "close the renderer: stop the host render thread first, then hand over to the SDK", void, h_ar_Close, void *obj, void *state) {
     static void (*orig)(void *, void *); if (!orig) orig = gsym("_ZN2nn5audio18CloseAudioRendererENS0_19AudioRendererHandleE");
     // Join the render thread first (it checks open every round and at most every 10 ms while waiting for the output): it may be inside exec(), which uses the renderer the SDK is about to free.
@@ -279,12 +331,25 @@ HLE_FORCE("_ZN2nn5audio18CloseAudioRendererENS0_19AudioRendererHandleE", "close 
     for (int i = 0; i < AR_MAX && !a; i++) if (g_ar[i].handle[0] == obj) a = &g_ar[i];
     if (a && a->render_tt) { atomic_store(&a->open, 0); dm_guest_thread_join(a->render_tt); a->render_tt = NULL; }
     void *owned = objmap_del(obj), *sev = rev_find(obj);
+#ifdef DM_X64
+    dm_x64_call2((const void *)orig, (uint64_t)(uintptr_t)obj, (uint64_t)(uintptr_t)state);
+#else
     orig(obj, state);
+#endif
+#ifdef _WIN32
+    _aligned_free(owned);
+#else
     free(owned);
+#endif
     if (a) { pthread_mutex_lock(&g_ar_mu); a->handle[0] = NULL; a->sys = NULL; pthread_mutex_unlock(&g_ar_mu); }
     if (sev) {   // the SDK's Close does not touch the event (SDK 3 to 18); destroying it closes the renderer's ends, and the game's copied read end stays the game's
         static void (*destroy)(void *); if (!destroy) destroy = gsym("_ZN2nn2os18DestroySystemEventEPNS0_15SystemEventTypeE");
-        destroy(sev); rev_set(sev, NULL);
+#ifdef DM_X64
+        dm_x64_call1((const void *)destroy, (uint64_t)(uintptr_t)sev);
+#else
+        destroy(sev);
+#endif
+        rev_set(sev, NULL);
     }
 }
 
@@ -329,7 +394,11 @@ static int cmd_walks(const uint8_t *cl, uint32_t ncmd, const uint8_t *end) {
 HLE_FORCE("_ZN2nn5audio6server16UpsamplerManager8AllocateEv", "upsampler for a DeviceSink below 48 kHz: none with CPU rendering (no manager), the host resamples its output",
           void *, h_up_Allocate, void *mgr) {
     static void *(*orig)(void *); if (!orig) orig = gsym("_ZN2nn5audio6server16UpsamplerManager8AllocateEv");
+#ifdef DM_X64
+    return mgr ? (void *)(uintptr_t)dm_x64_call1((const void *)orig, (uint64_t)(uintptr_t)mgr) : NULL;
+#else
     return mgr ? orig(mgr) : NULL;
+#endif
 }
 enum { RS_T = 16 };
 static uint32_t up_3_2(ar_t *a, const int32_t *in, uint32_t n, int32_t *out) {
@@ -562,7 +631,12 @@ static Result render_once(ar_t *a, uint8_t *sys, int16_t *dst, int *nout) {
         tmax = gsym("_ZN2nn5audio3dsp20CommandListProcessor17SetProcessTimeMaxEj"); setup = gsym("_ZN2nn5audio3dsp20CommandListProcessor5SetupEPKvm");
         process = gsym("_ZN2nn5audio3dsp20CommandListProcessor7ProcessEv");
     }
+#ifdef DM_X64
+    int md = gen20 ? *(int32_t *)(sys + 0x4c) : (int)dm_x64_call1((const void *)mode, (uint64_t)(uintptr_t)sys);
+    int dv = gen20 ? *(int32_t *)(sys + 0x48) : (int)dm_x64_call1((const void *)device, (uint64_t)(uintptr_t)sys);
+#else
     int md = gen20 ? *(int32_t *)(sys + 0x4c) : mode(sys), dv = gen20 ? *(int32_t *)(sys + 0x48) : device(sys);
+#endif
     if (md != 1 || dv != 1) return 0x40299;   // same as the original: manual rendering needs CPU + manual mode
     int mine = t_ar == a;   // the render thread itself, whose steps the watch follows; else a catch-up frame on the game's update thread
     if (mine) ar_step(a, AR_ST_RENDER_MU); else atomic_fetch_add(&g_render_waiting, 1);
@@ -572,6 +646,27 @@ static Result render_once(ar_t *a, uint8_t *sys, int16_t *dst, int *nout) {
     // Command generation must exclude the game thread's RequestUpdate (AudioRenderSystem::Update, which holds the mutex at mu_off): the original system thread (SendCommandToDsp) generates under the same lock. Processing (the CPU DSP) stays outside the lock, as in the original.
     uint8_t *cl; size_t n;
     if (mine) ar_step(a, AR_ST_UPDATE_LOCK);
+#ifdef DM_X64
+    dm_x64_call1((const void *)lock, (uint64_t)(uintptr_t)(sys + mu_off));
+    if (mine) ar_step(a, AR_ST_GENERATE);
+    if (gen20) {
+        uint64_t ga[3] = {(uint64_t)(uintptr_t)sys, (uint64_t)(uintptr_t)*(uint8_t **)(sys + 0xf8), (uint64_t)*(size_t *)(sys + 0x100)};
+        uint64_t x1 = 0;
+        cl = (uint8_t *)(uintptr_t)dm_x64_call_pair((const void *)gen20, &x1, ga, 3);
+        n = (size_t)x1;
+    } else {
+        cl = (uint8_t *)(uintptr_t)dm_x64_call1((const void *)cbuf, (uint64_t)(uintptr_t)sys);
+        size_t sz = (size_t)dm_x64_call1((const void *)cbsz, (uint64_t)(uintptr_t)sys);
+        n = (size_t)dm_x64_call3((const void *)gen, (uint64_t)(uintptr_t)sys, (uint64_t)(uintptr_t)cl, (uint64_t)sz);
+    }
+    dm_x64_call1((const void *)unlock, (uint64_t)(uintptr_t)(sys + mu_off));
+    atomic_fetch_add(&a->renders, 1);
+    if (mine) ar_step(a, AR_ST_PROCESS);
+    uint64_t proc[16] __attribute__((aligned(16))) = {0};
+    dm_x64_call2((const void *)tmax, (uint64_t)(uintptr_t)proc, 0xffffffffu);
+    dm_x64_call3((const void *)setup, (uint64_t)(uintptr_t)proc, (uint64_t)(uintptr_t)cl, (uint64_t)n);
+    dm_x64_call1((const void *)process, (uint64_t)(uintptr_t)proc);
+#else
     lock(sys + mu_off);
     if (mine) ar_step(a, AR_ST_GENERATE);
     if (gen20) { span_t sp = gen20(sys, *(uint8_t **)(sys + 0xf8), *(size_t *)(sys + 0x100)); cl = sp.p; n = sp.n; }
@@ -581,6 +676,7 @@ static Result render_once(ar_t *a, uint8_t *sys, int16_t *dst, int *nout) {
     if (mine) ar_step(a, AR_ST_PROCESS);
     uint64_t proc[16] __attribute__((aligned(16))) = {0};   // CommandListProcessor (0x58 bytes; 0x60 in SDK 21, whose Process reads +0x58)
     tmax(proc, 0xffffffffu); setup(proc, cl, n); process(proc);
+#endif
     if (mine) ar_step(a, AR_ST_CAPTURE);
     if (dst) *nout = capture(a, cl, n, dst);
     // render time per frame (budget: 5 ms per frame): mean / max every 2000 frames
@@ -639,7 +735,13 @@ HLE_FORCE("_ZN2nn5audio6server17AudioRenderSystem6UpdateEPvmS3_mPKvm", "renderer
           Result, h_ars_Update, uint8_t *sys, void *o, size_t on, void *p, size_t pn, const void *in, size_t inn) {
     static Result (*orig)(void *, void *, size_t, void *, size_t, const void *, size_t); if (!orig) orig = gsym("_ZN2nn5audio6server17AudioRenderSystem6UpdateEPvmS3_mPKvm");
     ar_t *a = ar_of_sys(sys);
-    if (!a) return orig(sys, o, on, p, pn, in, inn);   // two renderers just opened, neither has rendered: at most one catch-up frame less
+    if (!a) {
+#ifdef DM_X64
+        return (Result)dm_x64_call7((const void *)orig, (uint64_t)(uintptr_t)sys, (uint64_t)(uintptr_t)o, (uint64_t)on, (uint64_t)(uintptr_t)p, (uint64_t)pn, (uint64_t)(uintptr_t)in, (uint64_t)inn);
+#else
+        return orig(sys, o, on, p, pn, in, inn);   // two renderers just opened, neither has rendered: at most one catch-up frame less
+#endif
+    }
     uint64_t u = atomic_fetch_add(&a->updates, 1) + 1, r = atomic_load(&a->renders);
     if (a->updated && r == a->last_r && !audio_ahead(a)) {
         uint64_t c = atomic_fetch_add(&a->catchups, 1) + 1;
@@ -659,7 +761,11 @@ HLE_FORCE("_ZN2nn5audio6server17AudioRenderSystem6UpdateEPvmS3_mPKvm", "renderer
     }
     static int tr = -1; if (tr < 0) tr = getenv("DM_AUDREN_TRACE") != NULL;
     if (tr && u < 200) LOG("audren update #%llu t=%.3f ms, %llu frames rendered since the last update", (unsigned long long)u, now_ns() / 1e6, (unsigned long long)(atomic_load(&a->renders) - (a->updated ? a->last_r : 0)));
+#ifdef DM_X64
+    Result res = (Result)dm_x64_call7((const void *)orig, (uint64_t)(uintptr_t)sys, (uint64_t)(uintptr_t)o, (uint64_t)on, (uint64_t)(uintptr_t)p, (uint64_t)pn, (uint64_t)(uintptr_t)in, (uint64_t)inn);
+#else
     Result res = orig(sys, o, on, p, pn, in, inn);
+#endif
     a->last_r = atomic_load(&a->renders); a->updated = 1;
     return res;
 }

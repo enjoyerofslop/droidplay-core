@@ -26,6 +26,9 @@ static _Atomic int g_watch_pregame = 1;
 static _Atomic int g_watch_stage_idx;
 static char g_watch_stage[2][256] = {"startup", "startup"};
 static unsigned g_watch_stall;
+#ifdef DM_X64
+static uint64_t g_watch_wall_ns, g_watch_start_ns;
+#endif
 static void (*g_dump_hook)(void);
 static void (*g_gfx_hook)(void);   // the graphics backend's part of a crash dump (crash_set_gfx_hook)
 static void (*g_mark_hook)(void);   // the graphics backend's records for the next start, async-signal-safe writes only (crash_set_mark_hook)
@@ -78,6 +81,13 @@ static void *watchdog_main(void *arg) {
         // Read the last progress time first, then read now: reading in the opposite order, if the game thread happens to record progress between the two reads, last is newer than now and now − last underflows as unsigned into "no progress since second 18446744073",
         // which is misjudged on the spot as a hang and exits (accept inv_drag_out, local load 11, the watchdog thread was switched out between the two reads). Reading this way gives last ≤ now; and if the clock ever wraps around it is not judged either
         uint64_t last = atomic_load(&g_watch_last_ns), now = watch_now_ns();
+#ifdef DM_X64
+        if (g_watch_wall_ns && now - g_watch_start_ns >= g_watch_wall_ns) {
+            LOG("watchdog: wall limit reached (%llu s)", (unsigned long long)(g_watch_wall_ns / 1000000000ull));
+            fflush(stderr);
+            _exit(0);
+        }
+#endif
         if (last > now) continue;
         // Second-scale stall (progress has stopped for more than 1 second but has not yet reached the kill threshold): do not exit, dump what each thread is waiting on. When hitting a case of "only one frame every 2 seconds", the 15-second threshold cannot catch it and the log has nothing on what it is waiting for.
         // Dump only after entering a run; at most 3 dumps per process, at least 10 seconds between two dumps (the loading screen and the pause menu also stop ticks, do not let them flood the log)
@@ -138,9 +148,30 @@ void dm_backtrace(uint64_t fp) {
 static int (*g_fault_hook[MAX_FAULT_HOOK])(void *addr, int is_write, void *uc);
 static void (*g_write_prep[MAX_FAULT_HOOK])(void *addr, size_t len);
 static int g_nfault_hook, g_nwrite_prep;
+#ifdef DM_X64
+static int win_fault_dispatch(void *addr, int is_write, void *uc) {
+    for (int i = 0; i < g_nfault_hook; i++) if (g_fault_hook[i](addr, is_write, uc)) return 1;
+    return 0;
+}
+void dm_win_crash_report(uint32_t code, void *addr, int is_write, uint64_t host_rip) {
+    fprintf(stderr, "[dm] CRASH win_exc=%#x write=%d", code, is_write);
+    off("addr", (uint64_t)(uintptr_t)addr);
+    off("host_rip", host_rip);
+    off("guest_pc", dm_x64_current_pc());
+    off("guest_lr", dm_x64_current_lr());
+    fprintf(stderr, " guest_sp=%#llx\n", (unsigned long long)dm_x64_current_sp());
+    dm_backtrace(dm_x64_current_fp());
+    if (g_dump_hook) g_dump_hook();
+    fflush(stderr);
+}
+#endif
 void dm_fault_hook_register(int (*fn)(void *addr, int is_write, void *uc)) {
     if (g_nfault_hook >= MAX_FAULT_HOOK) die("too many page fault hooks");
     g_fault_hook[g_nfault_hook++] = fn;
+#ifdef DM_X64
+    extern void dm_win_install_veh(int (*)(void *, int, void *));
+    dm_win_install_veh(win_fault_dispatch);
+#endif
 }
 static void (*g_res_report)(uint32_t tick, const char *why);   // Resource count callback (registered by the graphics layer, called by diag.c per tick / event)
 void dm_res_report_register(void (*fn)(uint32_t tick, const char *why)) { g_res_report = fn; }
@@ -266,6 +297,21 @@ void crash_thread_init(void) {
     pthread_setspecific(g_altstack_key, ss.ss_sp);
 }
 void crash_install(void) {
+#ifdef DM_X64
+    extern void dm_win_install_veh(int (*)(void *, int, void *));
+    dm_win_install_veh(win_fault_dispatch);
+    const char *watch = getenv("DM_WATCH"), *stall = getenv("DM_WATCH_STALL");
+    if (watch && atoi(watch) > 0) {
+        g_watch_wall_ns = (uint64_t)atoi(watch) * 1000000000ull;
+        g_watch_start_ns = watch_now_ns();
+    }
+    if (watch || stall) {
+        g_watch_stall = stall && atoi(stall) > 0 ? (unsigned)atoi(stall) : 15;
+        atomic_store(&g_watch_last_ns, watch_now_ns());
+        pthread_t th; if (pthread_create(&th, NULL, watchdog_main, NULL)) die("watchdog thread");
+        pthread_detach(th);
+    }
+#else
     crash_thread_init();
     struct sigaction sa = {.sa_sigaction = on_crash, .sa_flags = SA_SIGINFO | SA_ONSTACK};
     sigaction(SIGALRM, &sa, 0);
@@ -283,4 +329,5 @@ void crash_install(void) {
     // abort() too (an assertion or an uncaught exception in the host or a framework): Big Brain Academy: Brain vs. Brain died once with SIGABRT 11 minutes into a run with nothing
     // in the log and no crash report, so where it came from was lost
     sigaction(SIGABRT, &sa, 0);
+#endif
 }
