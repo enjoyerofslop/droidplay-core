@@ -19,6 +19,8 @@ void guest_thread_init(void) {
     { sigset_t s; sigemptyset(&s); int sig[] = {SIGUSR2, SIGALRM, SIGSEGV, SIGBUS, SIGILL, SIGTRAP, SIGABRT, dm_android_suspend_signal()};
       for (unsigned i = 0; i < sizeof sig / sizeof *sig; i++) sigaddset(&s, sig[i]);
       pthread_sigmask(SIG_UNBLOCK, &s, NULL); }
+#elif defined(DM_X64)
+    dm_slots_thread_init();
 #endif
     dm_slot_set(g_key18, 0);
     // The TLS block and the thread-local region are freed when the thread exits. The guest overwrites the slots of the TLS / thread-local-region keys (it sets its own thread pointer), so they cannot be freed by the current value in the key:
@@ -59,6 +61,10 @@ static void gslot_key_init(void) {
 }
 void dm_gate_nested(uint64_t sp) { die("SVC gate entered on its own gate stack (sp %#llx): a gate handler ran guest code", (unsigned long long)sp); }
 __attribute__((noinline)) void guest_gate_stack(int own_stack) {
+#ifdef DM_X64
+    (void)own_stack;
+    return;
+#endif
     pthread_once(&g_gslot_once, gslot_key_init);
     uint8_t *top;
     if (own_stack) top = (uint8_t *)__builtin_frame_address(0);   // this function's frame record: everything above it is the caller's frame, everything below is free once the guest runs elsewhere

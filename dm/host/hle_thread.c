@@ -98,6 +98,9 @@ typedef struct thr {
     sync_ref_t wobjs[MAX_SYNC_OBJECTS]; int wn, widx;   // WaitSynchronization's retained objects (the first wn) and the index the completing signal recorded, independent of handle reuse and guest memory (Horizon: KThread's sync object buffer)
     int ctx_ok; uint64_t ctx_x[29], ctx_fp, ctx_lr, ctx_sp, ctx_pc; uint32_t ctx_pstate, ctx_fpcr, ctx_fpsr; __uint128_t ctx_v[32];
     pthread_cond_t pcv;
+#ifdef DM_X64
+    dm_x64_ctx_t *x64_ctx;
+#endif
 } thr_t;
 static thr_t *g_all;
 extern __thread _Atomic int dm_host_work;   // declared in hle.h too; defined in hle_nvn.c
@@ -434,11 +437,20 @@ static void *thread_main(void *p) {
     crash_thread_init();
     guest_thread_init(); guest_thread_set_id(t->id);
     guest_gate_stack(1);   // the guest runs on its own stack from dm_thread_enter on: this pthread's stack below this frame is where its SVCs run
+#ifdef DM_X64
+    dm_x64_thread_init();
+    pthread_mutex_lock(&G); t->x64_ctx = dm_x64_current_ctx(); pthread_mutex_unlock(&G);
+#endif
     pthread_mutex_lock(&G); thr_await_start(t); pthread_mutex_unlock(&G);
     { char nb[48], hn[64]; snprintf(hn, sizeof hn, "%#x %s", t->handle, thr_name(t, nb, sizeof nb)); pthread_setname_np(hn); }   // the guest's name (set before StartThread) for sample / Instruments
     t->host_sp = (uintptr_t)__builtin_frame_address(0) & ~(uintptr_t)15;   // below it only this frame, which is never returned to
+#ifdef DM_X64
+    dm_x64_thread_enter(t->entry, t->arg, t->stack_top);
+    return NULL;
+#else
     dm_thread_enter(t->entry, t->arg, t->stack_top);   // Does not return: the guest must exit through ExitThread
     die("guest thread entry returned");
+#endif
 }
 static void thr_free(thr_t *t) {   // Holding G; unlink from the all-threads chain and free
     for (thr_t **p = &g_all; *p; p = &(*p)->all) if (*p == t) { *p = t->all; break; }
@@ -469,6 +481,10 @@ static void thread_exit(thr_t *t) {
     // pthread_exit on the host thread's own stack, not the guest's: the libc runs the key destructors and frees memory there, and some guest stacks are a few KiB.
     // Bowser's Fury on Android: SIGSEGV just below sp inside bionic's pthread_exit (jemalloc under a key destructor) when a thread with a small stack exited
     if (hsp) __asm__ volatile("mov sp, %0\n\tmov x29, #0\n\tblr %1\n\tbrk #0" :: "r"(hsp), "r"(exit_on_host) : "memory");
+#elif defined(DM_X64)
+    (void)hsp;
+    dm_x64_thread_exit();
+    return;
 #endif
     pthread_exit(NULL);
 }
@@ -522,11 +538,27 @@ void thr_svc_leave(void) {
     t->paused = 0; atomic_fetch_and(&t->svc_state, ~1); atomic_store(&t->svc_regs, NULL);
     pthread_mutex_unlock(&G);
 }
+#ifdef DM_X64
+void dm_x64_check_pause_point(void) {
+    thr_t *t = pthread_getspecific(g_keythr);
+    if (!t || !atomic_load(&t->pause_req)) return;
+    pthread_mutex_lock(&G);
+    while (t->pause_req) {
+        t->paused = 1;
+        pthread_cond_broadcast(&t->pcv);
+        pthread_cond_wait(&t->pcv, &G);
+    }
+    t->paused = 0;
+    pthread_mutex_unlock(&G);
+}
+static void pause_install(void) {}
+#else
 static void pause_install(void) {
     struct sigaction sa = {.sa_sigaction = on_pause_sig, .sa_flags = SA_SIGINFO | SA_ONSTACK | SA_RESTART};
     sigemptyset(&sa.sa_mask);
     sigaction(SIGUSR2, &sa, NULL);
 }
+#endif
 // Horizon svc::ThreadContext (arm64, 0x320 bytes)
 typedef struct { uint64_t r[29], fp, lr, sp, pc; uint32_t pstate, pad; __uint128_t v[32]; uint32_t fpcr, fpsr; uint64_t tpidr; } hz_ctx_t;
 _Static_assert(sizeof(hz_ctx_t) == 0x320, "ThreadContext");
@@ -542,6 +574,11 @@ static void ctx_fill(const thr_t *t, hz_ctx_t *o) {   // holding G, t is stopped
         memcpy(o->r, t->ctx_x, sizeof o->r); o->fp = t->ctx_fp; o->lr = t->ctx_lr; o->sp = t->ctx_sp; o->pc = t->ctx_pc; o->pstate = t->ctx_pstate;
         memcpy(o->v, t->ctx_v, sizeof o->v); o->fpcr = t->ctx_fpcr; o->fpsr = t->ctx_fpsr;
     }
+#ifdef DM_X64
+    else if (t->x64_ctx) {
+        dm_x64_snapshot_context(t->x64_ctx, o);
+    }
+#endif
 }
 
 // DM_HITCH_DUMP=<ms>[:<s>] (diagnostic): when no frame has been presented for <ms>, from <s> seconds after the start on, log every guest thread once per stall: priority, core and
@@ -641,6 +678,10 @@ uint32_t svc_thread_main_init(void) {
     pthread_get_qos_class_np(pthread_self(), &qc, &rp); t->qos = (uint32_t)qc;
     pthread_mutex_lock(&G); t->handle = h_new(O_THREAD, t); t->id = g_next_id++; t->all = g_all; g_all = t; pthread_mutex_unlock(&G);
     pthread_setspecific(g_keythr, t);
+#ifdef DM_X64
+    dm_x64_thread_init();
+    t->x64_ctx = dm_x64_current_ctx();
+#endif
     guest_thread_set_id(t->id);   // main.c ran guest_thread_init before this, and no guest code has run yet
     pthread_setname_np("0x1001 main thread");
     LOG("main guest thread QoS %#x (priority %d)", t->qos, t->prio);
@@ -1192,13 +1233,23 @@ static int svc_thread_impl(int num, uint64_t *regs) {
             if (!t->started || t->exited || (st & 1)) t->paused = 1;
             uint64_t t0 = now_ns(); int warned = 0;
             while (!t->paused && !t->exited) {
+#ifdef DM_X64
+                if (t->x64_ctx) dm_x64_request_halt(t->x64_ctx);
+#else
                 pthread_mutex_unlock(&G); pthread_kill(t->pt, SIGUSR2); pthread_mutex_lock(&G);
+#endif
                 if (t->paused || t->exited) break;
                 struct timespec dl; clock_gettime(CLOCK_REALTIME, &dl); dl.tv_nsec += 100000; if (dl.tv_nsec >= 1000000000) { dl.tv_sec++; dl.tv_nsec -= 1000000000; }
                 pthread_cond_timedwait(&t->pcv, &G, &dl);
                 if (!warned && now_ns() - t0 > 1000000000ull) { warned = 1; LOG("[RED] thread %#x still not suspended after more than 1 second (stuck in host code?)", t->handle); }
             }
-        } else { atomic_store(&t->pause_req, 0); atomic_fetch_and(&t->svc_state, ~2); t->paused = 0; pthread_cond_broadcast(&t->pcv); }
+        } else {
+            atomic_store(&t->pause_req, 0); atomic_fetch_and(&t->svc_state, ~2); t->paused = 0;
+#ifdef DM_X64
+            if (t->x64_ctx) dm_x64_clear_halt(t->x64_ctx);
+#endif
+            pthread_cond_broadcast(&t->pcv);
+        }
         pthread_mutex_unlock(&G);
         { static int n; if (n++ < 4) LOG("SetThreadActivity %#x → %s (%s)", (uint32_t)regs[0], act ? "pause" : "resume", r ? "failed" : "ok"); }
         regs[0] = (uint64_t)r; return 1;
@@ -1383,9 +1434,15 @@ void hle_bind_system_event(void *ev, int autoclear) {      // Must be called on 
     static uint32_t (*create)(void *, int, int); static uint32_t (*getw)(const void *);
     if (!create) { create = guest_sym("_ZN2nn2os17CreateSystemEventEPNS0_15SystemEventTypeENS0_14EventClearModeEb");
                    getw = guest_sym("_ZN2nn2os30GetWritableHandleOfSystemEventEPKNS0_15SystemEventTypeE"); }
+#ifdef DM_X64
+    uint32_t r = (uint32_t)dm_x64_call3((const void *)create, (uint64_t)(uintptr_t)ev, (uint64_t)autoclear, 1);
+    if (r) die("CreateSystemEvent failed %#x", r);
+    wh = (uint32_t)dm_x64_call1((const void *)getw, (uint64_t)(uintptr_t)ev);
+#else
     uint32_t r = create(ev, autoclear, 1);
     if (r) die("CreateSystemEvent failed %#x", r);
     wh = getw(ev);
+#endif
     pthread_mutex_lock(&g_se_lock);
     if (g_nse >= (int)(sizeof g_se / sizeof g_se[0])) die("SystemEvent binding table full");
     g_se[g_nse].ev = ev; g_se[g_nse].wh = wh; g_se[g_nse++].id = g_next_se_id++;

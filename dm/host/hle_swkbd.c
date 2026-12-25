@@ -165,9 +165,15 @@ HLE_FORCE("_ZN2nn5swkbd14InlineKeyboard4CalcEv", "inline keyboard per-frame upda
     if (i >= 0 && g_ikb[i].finished_due) { g_ikb[i].finished_due = 0; fin = g_ikb[i].finished; }
     if (i >= 0 && g_ikb[i].pending) { g_ikb[i].pending = 0; ask = 1; fn = g_ikb[i].cancel; enter = g_ikb[i].enter; changed = g_ikb[i].changed; max = g_ikb[i].max_len; }
     pthread_mutex_unlock(&g_ikb_mu);
+#ifdef DM_X64
+    if (init) dm_x64_call0((const void *)init);
+    if (rel) dm_x64_call0((const void *)rel);
+    if (fin) dm_x64_call0((const void *)fin);
+#else
     if (init) init();   // guest code, called on the guest thread that called Calc (as on hardware)
     if (rel) rel();
     if (fin) fin();
+#endif
     if (!ask) return i >= 0 ? g_ikb[i].state : 0;
     char text[502 * 3 + 1]; int r = 0;
     if (enter) {   // as swkbd_show: DM_KBD answers without a box; the guest clock stands still while the box is up
@@ -177,12 +183,21 @@ HLE_FORCE("_ZN2nn5swkbd14InlineKeyboard4CalcEv", "inline keyboard per-frame upda
     }
     LOG("swkbd: inline keyboard %p → %s%s%s", kb, r > 0 ? "OK '" : enter ? "cancel" : "no enter callback, cancel", r > 0 ? text : "", r > 0 ? "'" : "");
     pthread_mutex_lock(&g_ikb_mu); if (g_ikb[i].kb == kb) g_ikb[i].state = 1; pthread_mutex_unlock(&g_ikb_mu);   // the keyboard closes once the text is decided or cancelled
+#ifdef DM_X64
+    if (r <= 0) { if (fn) dm_x64_call0((const void *)fn); return 1; }
+    static ikb_str_arg a; memset(&a, 0, sizeof a);
+    size_t n = swkbd_u8_to_u16(text, max > 0 ? (size_t)max : 500, a.str, 502);
+    a.length = (int32_t)n; a.cursor = (int32_t)n;
+    if (changed) dm_x64_call1((const void *)changed, (uint64_t)(uintptr_t)&a);
+    dm_x64_call1((const void *)enter, (uint64_t)(uintptr_t)&a);
+#else
     if (r <= 0) { if (fn) fn(); return 1; }
     static ikb_str_arg a; memset(&a, 0, sizeof a);   // one keyboard request at a time; static keeps 1 KB off the guest stack
     size_t n = swkbd_u8_to_u16(text, max > 0 ? (size_t)max : 500, a.str, 502);
     a.length = (int32_t)n; a.cursor = (int32_t)n;
     if (changed) changed(&a);
     enter(&a);
+#endif
     return 1;
 }
 HLE_FORCE("_ZN2nn5swkbd14InlineKeyboard29SetFinishedInitializeCallbackEPFvvE", "inline keyboard: records the finished-initialize callback, called on the next Calc after Initialize", void, h_ikb_SetFinInit, void *kb, ikb_cb0 fn) {

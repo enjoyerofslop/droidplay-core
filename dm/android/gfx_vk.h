@@ -2,7 +2,13 @@
 #pragma once
 #include <pthread.h>
 #include <stdint.h>
+#ifdef DM_WINDOWS_X64
+#define VK_USE_PLATFORM_WIN32_KHR 1
+#define VKB_SURFACE_FN(X) X(vkCreateWin32SurfaceKHR)
+#else
 #define VK_USE_PLATFORM_ANDROID_KHR 1
+#define VKB_SURFACE_FN(X) X(vkCreateAndroidSurfaceKHR)
+#endif
 #define VK_NO_PROTOTYPES 1   // every vk* below is a pointer, filled from the driver vk_driver.c opens: the system's, or DM_VK_DRIVER's
 #include <vulkan/vulkan.h>
 
@@ -15,7 +21,7 @@
     X(vkCmdCopyImage) X(vkCmdCopyImageToBuffer) X(vkCmdDispatch) X(vkCmdDispatchIndirect) X(vkCmdDraw) X(vkCmdDrawIndexed) X(vkCmdDrawIndexedIndirect) X(vkCmdEndQuery) X(vkCmdEndRenderPass) \
     X(vkCmdPipelineBarrier) X(vkCmdPushConstants) X(vkCmdResetQueryPool) X(vkCmdResolveImage) X(vkCmdSetBlendConstants) X(vkCmdSetDepthBias) \
     X(vkCmdSetScissor) X(vkCmdSetStencilCompareMask) X(vkCmdSetStencilReference) X(vkCmdSetStencilWriteMask) X(vkCmdSetViewport) X(vkCmdWriteTimestamp) \
-    X(vkCreateAndroidSurfaceKHR) X(vkCreateBuffer) X(vkCreateBufferView) X(vkCreateCommandPool) X(vkCreateComputePipelines) X(vkCreateDescriptorPool) \
+    VKB_SURFACE_FN(X) X(vkCreateBuffer) X(vkCreateBufferView) X(vkCreateCommandPool) X(vkCreateComputePipelines) X(vkCreateDescriptorPool) \
     X(vkCreateDescriptorSetLayout) X(vkCreateDevice) X(vkCreateFence) X(vkCreateFramebuffer) X(vkCreateGraphicsPipelines) X(vkCreateImage) \
     X(vkCreateImageView) X(vkCreatePipelineCache) X(vkCreatePipelineLayout) X(vkCreateQueryPool) X(vkCreateRenderPass) X(vkCreateSampler) \
     X(vkCreateSemaphore) X(vkCreateShaderModule) X(vkCreateSwapchainKHR) X(vkDestroyBuffer) X(vkDestroyBufferView) X(vkDestroyCommandPool) X(vkDestroyDescriptorPool) \
@@ -29,7 +35,11 @@
     X(vkGetPhysicalDeviceSurfaceSupportKHR) X(vkGetPipelineCacheData) X(vkGetQueryPoolResults) X(vkGetSwapchainImagesKHR) X(vkInvalidateMappedMemoryRanges) X(vkMapMemory) X(vkQueuePresentKHR) \
     X(vkQueueSubmit) X(vkResetCommandBuffer) X(vkResetCommandPool) X(vkResetDescriptorPool) X(vkResetFences) X(vkUnmapMemory) X(vkUpdateDescriptorSets) \
     X(vkWaitForFences)
+#ifdef DM_WINDOWS_X64
+#define VKB_DECL(f) extern PFN_##f f;
+#else
 #define VKB_DECL(f) extern __attribute__((visibility("hidden"))) PFN_##f f;
+#endif
 VKB_FNS_GLOBAL(VKB_DECL) VKB_FNS(VKB_DECL)
 #undef VKB_DECL
 // vk_driver.c. vk_driver_dirs (the front end, before the device is made): DM_VK_DRIVER is looked for relative to ext, the folder env.txt is in, and copied into internal.

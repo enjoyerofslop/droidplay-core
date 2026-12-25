@@ -50,6 +50,18 @@ static void tsd_check(void) {
     dm_slot_set(g_key18, 0);
     dm_slots_x18_restore();   // this loading thread goes back into bionic's frames: x18 is theirs again (a guest thread's x18 is set at its entry)
 }
+#elif defined(DM_X64)
+static void create_keys(void) {
+    g_key18 = KEY_K18; g_keytls = KEY_KTLS; g_keytlr = KEY_KTLR; g_keygate = KEY_KGATE;
+    LOG("x64 JIT thread slots: K18=%lu KTLS=%lu KTLR=%lu KGATE=%lu", (unsigned long)g_key18, (unsigned long)g_keytls, (unsigned long)g_keytlr, (unsigned long)g_keygate);
+}
+static uint64_t key_page_entry(unsigned i) { return (uint64_t)(i + 1) * 8; }
+static void tsd_check(void) {
+    dm_slots_thread_init();
+    dm_slot_set(g_key18, (void *)0x1234);
+    if (dm_slot_get(g_key18) != (void *)0x1234) die("x64 slot layout mismatch");
+    dm_slot_set(g_key18, 0);
+}
 #else
 static void create_keys(void) {
     if (pthread_key_create(&g_key18, NULL) || pthread_key_create(&g_keytls, NULL) ||
@@ -251,7 +263,11 @@ static void *force_lookup(const char *name) {
         unsigned i = g_fidx[j] - 1;
         if (!strcmp(g_force[i].name, name)) {
             if (!g_force_hits[i]++ && g_flag.imports) LOG("force %s  (%s)", name, g_force[i].why);
+#ifdef DM_X64
+            return (void *)(uintptr_t)dm_x64_bridge_for_host(name, g_force[i].fn);
+#else
             void *hlecount_wrap(const char *, const char *, void *); return hlecount_wrap("FORCE", name, g_force[i].fn);   // A counting stub when DM_HLECOUNT is set
+#endif
         }
     }
     return NULL;
@@ -274,6 +290,8 @@ static void read_layout(module_t *m, const char *dir) {
     char line[256], key[48]; unsigned long v; unsigned seen = 0;
 #ifdef __ANDROID__
     const char *want = "android";
+#elif defined(DM_X64)
+    const char *want = "x64";
 #else
     const char *want = "apple";
 #endif
@@ -906,6 +924,10 @@ void run_module_inits(void) {
         module_t *m = &g_mod[i];
         if (!m->init || m->nro) continue;   // an NRO's init runs when the game loads it (hle_ro.c)
         LOG("%s: DT_INIT +%#llx (init_array %llu entries)", m->name, m->init, m->init_arraysz / 8);
+#ifdef DM_X64
+        dm_x64_call0(m->base + m->init);
+#else
         ((void (*)(void))(m->base + m->init))();
+#endif
     }
 }

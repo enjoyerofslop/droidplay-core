@@ -15,8 +15,9 @@ def STRX(t, n, imm12=0): return 0xF9000000 | (imm12 << 10) | (n << 5) | t
 # The base of the thread slots. Apple: mrs xt, tpidrro_el0 (the pthread TSD). Android (DM_TARGET=android): mov xt, x18, the slot block the host points x18 at
 # (dm.h dm_slot_get; Linux preserves x18, and every guest use of x18 is rewritten to slot K18, so the guest never changes it)
 TARGET = os.environ.get('DM_TARGET', 'apple')
-assert TARGET in ('apple', 'android'), f'DM_TARGET must be apple or android, not {TARGET}'
+assert TARGET in ('apple', 'android', 'x64'), f'DM_TARGET must be apple, android, or x64, not {TARGET}'
 def MRS_TPIDRRO(t): return (0xAA1203E0 | t) if TARGET == 'android' else (0xD53BD060 | t)
+def SVC(imm): return 0xD4000001 | ((imm & 0xFFFF) << 5)
 def ADRP(dd, pc, target):
     imm = ((target & ~0xFFF) - (pc & ~0xFFF)) >> 12; assert -(1 << 20) <= imm < (1 << 20)
     return 0x90000000 | ((imm & 3) << 29) | (((imm >> 2) & 0x7FFFF) << 5) | dd

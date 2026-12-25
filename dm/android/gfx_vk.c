@@ -138,7 +138,12 @@ static int vk_try(char *why, size_t nwhy) {
     uint32_t ni = 0; vkEnumerateInstanceExtensionProperties(NULL, &ni, NULL);
     VkExtensionProperties *ie = calloc(ni ? ni : 1, sizeof *ie); vkEnumerateInstanceExtensionProperties(NULL, &ni, ie);
     const char *iext[2]; uint32_t nie = 0;
-    if (has_ext(ie, ni, "VK_KHR_surface") && has_ext(ie, ni, "VK_KHR_android_surface")) { iext[nie++] = "VK_KHR_surface"; iext[nie++] = "VK_KHR_android_surface"; g_vk.has_surface = 1; }
+#ifdef DM_WINDOWS_X64
+#define DM_VK_SURFACE_EXT "VK_KHR_win32_surface"
+#else
+#define DM_VK_SURFACE_EXT "VK_KHR_android_surface"
+#endif
+    if (has_ext(ie, ni, "VK_KHR_surface") && has_ext(ie, ni, DM_VK_SURFACE_EXT)) { iext[nie++] = "VK_KHR_surface"; iext[nie++] = DM_VK_SURFACE_EXT; g_vk.has_surface = 1; }
     free(ie);
     VkApplicationInfo ai = {.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO, .pApplicationName = "nxnative", .apiVersion = VK_API_VERSION_1_1};
     VkInstanceCreateInfo ic = {.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, .pApplicationInfo = &ai, .enabledExtensionCount = nie, .ppEnabledExtensionNames = iext};
@@ -146,9 +151,34 @@ static int vk_try(char *why, size_t nwhy) {
     VkResult r = forced ? VK_ERROR_INITIALIZATION_FAILED : vkCreateInstance(&ic, NULL, &g_vk.inst);
     if (r != VK_SUCCESS) { g_vk.inst = VK_NULL_HANDLE; return vk_failed(why, nwhy, "no Vulkan instance", "vkCreateInstance", r, forced); }
     vk_driver_instance(g_vk.inst);
+#ifdef DM_WINDOWS_X64
+    uint32_t npd = 0; r = vkEnumeratePhysicalDevices(g_vk.inst, &npd, NULL);
+    if ((forced = vk_driver_fail("gpu")) || (r != VK_SUCCESS && r != VK_INCOMPLETE) || !npd)
+        return vk_failed(why, nwhy, "no GPU", r != VK_SUCCESS && r != VK_INCOMPLETE ? "vkEnumeratePhysicalDevices" : NULL, r, forced);
+    VkPhysicalDevice pds[16]; if (npd > 16) npd = 16;
+    r = vkEnumeratePhysicalDevices(g_vk.inst, &npd, pds);
+    if ((r != VK_SUCCESS && r != VK_INCOMPLETE) || !npd)
+        return vk_failed(why, nwhy, "no GPU", "vkEnumeratePhysicalDevices", r, 0);
+    const char *want_gpu = getenv("DM_VK_GPU");
+    uint32_t pick = 0; int best_score = -1;
+    for (uint32_t i = 0; i < npd; i++) {
+        VkPhysicalDeviceProperties p; vkGetPhysicalDeviceProperties(pds[i], &p);
+        LOG("[vk] GPU[%u]: %s (type=%u, vendor=%#x, device=%#x, Vulkan %u.%u.%u)", i, p.deviceName, (unsigned)p.deviceType, p.vendorID, p.deviceID,
+            VK_API_VERSION_MAJOR(p.apiVersion), VK_API_VERSION_MINOR(p.apiVersion), VK_API_VERSION_PATCH(p.apiVersion));
+        int score = p.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU ? 100
+                  : p.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU ? 50 : 10;
+        if (want_gpu && *want_gpu) {
+            char idx_s[16]; snprintf(idx_s, sizeof idx_s, "%u", i);
+            if (!strcmp(want_gpu, idx_s) || strstr(p.deviceName, want_gpu)) score += 1000;
+        }
+        if (score > best_score) { best_score = score; pick = i; }
+    }
+    g_vk.pd = pds[pick];
+#else
     uint32_t n = 1; r = vkEnumeratePhysicalDevices(g_vk.inst, &n, &g_vk.pd);
     if ((forced = vk_driver_fail("gpu")) || (r != VK_SUCCESS && r != VK_INCOMPLETE) || !n)
         return vk_failed(why, nwhy, "no GPU", r != VK_SUCCESS && r != VK_INCOMPLETE ? "vkEnumeratePhysicalDevices" : NULL, r, forced);
+#endif
     vkGetPhysicalDeviceProperties(g_vk.pd, &g_vk.props); vkGetPhysicalDeviceMemoryProperties(g_vk.pd, &g_vk.mp);
     if (VK_API_VERSION_MINOR(g_vk.props.apiVersion) >= 1 || VK_API_VERSION_MAJOR(g_vk.props.apiVersion) > 1) {
         VkPhysicalDeviceSubgroupProperties sg = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES};
@@ -178,7 +208,7 @@ static int vk_try(char *why, size_t nwhy) {
     if (has_ext(de, nd, "VK_KHR_swapchain")) { dext[nde++] = "VK_KHR_swapchain"; g_vk.has_swapchain = 1; }
     // A DM_VK_DRIVER driver must offer what the window needs (front_android.c vk_init refuses a device without it); the system's driver goes on without, as before
     if (vk_driver_name() && ((forced = vk_driver_fail("extensions")) || !g_vk.has_surface || !g_vk.has_swapchain)) {
-        free(de); return vk_failed(why, nwhy, forced ? "no window extensions" : !g_vk.has_surface ? "no VK_KHR_android_surface" : "no VK_KHR_swapchain", NULL, VK_SUCCESS, forced); }
+        free(de); return vk_failed(why, nwhy, forced ? "no window extensions" : !g_vk.has_surface ? "no " DM_VK_SURFACE_EXT : "no VK_KHR_swapchain", NULL, VK_SUCCESS, forced); }
     { const char *e = getenv("DM_VK_PRESENT_TIMING");   // frames start on the display's vsyncs and are shown at a time given with them (gfx_vk_vsync.inc); Android's loader implements it on every driver
       if (g_vk.has_swapchain && has_ext(de, nd, "VK_GOOGLE_display_timing") && !(e && *e == '0')) { dext[nde++] = "VK_GOOGLE_display_timing"; g_vk.has_display_timing = 1; } }
     // NVN vertex streams step per N instances (gfx_vk_draw.inc pipe_get). The KHR extension (core in Vulkan 1.4) has the EXT's structures and type values: a device that

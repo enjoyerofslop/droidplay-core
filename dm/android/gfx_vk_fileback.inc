@@ -12,6 +12,13 @@
 // - A range raw global memory places later is cut out of the file (gm_seg_insert → fb_placed: its blocks punched); a pool's Finalize gives its pieces back to
 //   anonymous memory with their bytes and punches them (fb_gone). Whole-guest backing (android/guest-file, q150) wrote about 100 MB/s because the game keeps
 //   rewriting its heap; pools written once per area load should cost a load's worth of writes.
+#ifdef DM_WINDOWS_X64
+static int fb_kinds(void) { return 0; }
+static void fb_take(const void *mem, uint64_t size, int flags) { (void)mem; (void)size; (void)flags; }
+static void fb_placed(uintptr_t lo, uintptr_t hi) { (void)lo; (void)hi; }
+static void fb_gone(const void *mem) { (void)mem; }
+static void fb_stat(void) {}
+#else
 #include "pool_fileback.h"   // the rules, checked on the host (dm/tools/tests/test_pool_fileback.py)
 #include <sys/syscall.h>
 #define FB_AUTO_GIB 14
@@ -155,3 +162,4 @@ static void fb_stat(void) {   // the periodic line (mtl_mem_stat), when on
         (unsigned long long)pools, n, in / 1048576.0, blocks / 1048576.0, cp / 1048576.0, cut / 1048576.0, back / 1048576.0, (fb_io_written() - g_fb_io0) / 1048576.0, (unsigned long long)fail,
         (unsigned long long)atomic_load(&g_fbz_waits));
 }
+#endif

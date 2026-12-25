@@ -255,6 +255,17 @@ HLE_FORCE("_ZN2nn3jit20CreateJitEnvironmentEPNS0_9JitHandleERKNS0_27JitEnvironme
          *cf = module_sym(m, "nnjitpluginConfigure"), *op = module_sym(m, "nnjitpluginOnPrepared");
     e->gen = module_sym(m, "nnjitpluginGenerateCode"); e->ctl = module_sym(m, "nnjitpluginControl");
     if (!gv || !cf || !e->gen || !op) die("jit: %s lacks the plugin entry points (GetVersion, Configure, GenerateCode, OnPrepared)", m->name);
+#ifdef DM_X64
+    if (m->init) dm_x64_call0(m->base + m->init);
+    uint64_t ver = dm_x64_call0(gv);
+    if (ver != 1) die("jit: %s is plugin version %llu, the service takes 1", m->name, (unsigned long long)ver);
+    void *res = (void *)(uintptr_t)dm_x64_bridge_for_host("jit_resolve", (void *)jit_resolve);
+    if (rb) dm_x64_call1(rb, (uint64_t)(uintptr_t)res);
+    if (sd) dm_x64_call2(sd, 0, (uint64_t)(uintptr_t)&res);
+    uint32_t flags = 0;
+    dm_x64_call1(cf, (uint64_t)(uintptr_t)&flags);
+    dm_x64_call1(op, (uint64_t)(uintptr_t)&e->cfg);
+#else
     if (m->init) ((void (*)(void))(m->base + m->init))();
     uint64_t ver = ((uint64_t (*)(void))gv)();
     if (ver != 1) die("jit: %s is plugin version %llu, the service takes 1", m->name, (unsigned long long)ver);
@@ -264,6 +275,7 @@ HLE_FORCE("_ZN2nn3jit20CreateJitEnvironmentEPNS0_9JitHandleERKNS0_27JitEnvironme
     uint32_t flags = 0;
     ((void (*)(uint32_t *))cf)(&flags);
     ((void (*)(jit_config *))op)(&e->cfg);
+#endif
     *out = e; g_jit_env = e;
     LOG("jit::CreateJitEnvironment: plugin %s (SHA-256 %s…, %u bytes) loaded; code memory %p + %#llx (MAP_JIT), data memory %p + %#llx, plugin state %p + %#llx (the work buffer's last part)",
         m->name, hx, n, rx, (unsigned long long)rx_size, ro, (unsigned long long)ro_size, (void *)e->cfg.tmem.offset, (unsigned long long)tmem_size);
@@ -275,7 +287,11 @@ HLE_FORCE("_ZN2nn3jit21DestroyJitEnvironmentENS0_9JitHandleE", "unload the plugi
     LOG("jit::DestroyJitEnvironment: GenerateCode %llu / %llu / %llu / %llu calls (commands 1-4)", (unsigned long long)e->ncalls[1], (unsigned long long)e->ncalls[2],
         (unsigned long long)e->ncalls[3], (unsigned long long)e->ncalls[4]);
     if (e->plugin) {
+#ifdef DM_X64
+        if (e->plugin->fini) dm_x64_call0(e->plugin->base + e->plugin->fini);
+#else
         if (e->plugin->fini) ((void (*)(void))(e->plugin->base + e->plugin->fini))();
+#endif
         e->plugin->loaded = 0;
         munmap((void *)e->rx, e->rx_size);
     }   // a served image stays mapped in the layout
@@ -337,7 +353,12 @@ HLE_FORCE("_ZN2nn3jit7ControlENS0_9JitHandleEmPKvmPvm", "the plugin's nnjitplugi
     if (!e->ctl) die("jit::Control: the plugin has no nnjitpluginControl");
     int ret = -1;
     pthread_mutex_lock(&e->mu);
+#ifdef DM_X64
+    uint64_t w = dm_x64_call7((const void *)e->ctl, (uint64_t)(uintptr_t)&ret, (uint64_t)(uintptr_t)&e->cfg, cmd,
+                              (uint64_t)(uintptr_t)in, (uint64_t)in_size, (uint64_t)(uintptr_t)out, (uint64_t)out_size);
+#else
     uint64_t w = e->ctl(&ret, &e->cfg, cmd, in, in_size, out, out_size);
+#endif
     pthread_mutex_unlock(&e->mu);
     LOG("jit::Control command %llu, in %p + %#zx, out %p + %#zx: %d%s", (unsigned long long)cmd, in, in_size, out, out_size, ret, w ? " (the plugin's wrapper failed)" : "");
     if (w) die("jit::Control: the plugin's wrapper failed (the SDK aborts)");
@@ -359,7 +380,17 @@ HLE_FORCE("_ZN2nn3jit12GenerateCodeEPNS0_9CodeRangeES2_NS0_9JitHandleEmPKvmRKS1_
 #if !TARGET_OS_IPHONE
     pthread_jit_write_protect_np(0);
 #endif
+#ifdef DM_X64
+    uint64_t ga[13] = {
+        (uint64_t)(uintptr_t)&ret, (uint64_t)(uintptr_t)&o0, (uint64_t)(uintptr_t)&o1,
+        (uint64_t)(uintptr_t)&e->cfg, cmd, (uint64_t)(uintptr_t)in, (uint64_t)in_size,
+        (uint64_t)(uintptr_t)c0_in, (uint64_t)(uintptr_t)c1_in, (uint64_t)(uintptr_t)d32,
+        (uint64_t)data_size, (uint64_t)(uintptr_t)out, (uint64_t)out_size
+    };
+    uint64_t w = dm_x64_call_n((const void *)e->gen, ga, 13);
+#else
     uint64_t w = e->gen(&ret, &o0, &o1, &e->cfg, cmd, in, in_size, c0_in, c1_in, d32, data_size, out, out_size);
+#endif
 #if !TARGET_OS_IPHONE
     pthread_jit_write_protect_np(1);
 #endif
