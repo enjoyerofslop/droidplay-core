@@ -386,6 +386,27 @@ class Cartridges(unittest.TestCase):   # a cartridge with several games (Batman:
         self.assertEqual((app, kind), (0x0100E870163CA000, None))
         self.assertEqual(seen, [0x0100E870163CA000, None])
 
+    def test_nsz_update_is_extracted_from_its_decompressed_nsp(self):   # have was built before unpack(fam), so extract() got the decompressed base .nsp paired with the raw update .nsz
+        tmp = Path(tempfile.mkdtemp()); self.addCleanup(shutil.rmtree, tmp)
+        nsp_dir = tmp / 'game'; nsp_dir.mkdir(); keys = tmp / 'prod.keys'; keys.write_text('')
+        base_nsz, upd_nsz = nsp_dir / 'base.nsz', nsp_dir / 'upd.nsz'
+        base_nsp, upd_nsp = nsp_dir / 'base.nsp', nsp_dir / 'upd.nsp'
+        raw_fam = {'base': base_nsz, 'base_version': 0, 'updates': [(131072, upd_nsz)], 'dlc': []}
+        nsp_fam = {'base': base_nsp, 'base_version': 0, 'updates': [(131072, upd_nsp)], 'dlc': []}
+        seen = []
+        class Stop(Exception): pass
+        def fake_extract(nx, k, ex, v, b, u, *a): seen.append((v, b, u)); raise Stop
+        with mock.patch.object(ba.bi, 'PROG', mock.Mock()), mock.patch.object(ba, 'say', lambda *a, **k: None), \
+             mock.patch.object(ba, 'data_dir', return_value=tmp / 'data'), \
+             mock.patch.object(ba, 'sdk_dir', return_value=tmp / 'sdk'), \
+             mock.patch.object(ba, 'scan', return_value=(nsp_dir, 0x0100A3501946E000, raw_fam, None)), \
+             mock.patch.object(ba.bi, 'decompress_nsz', return_value=nsp_fam), \
+             mock.patch.object(ba, 'build_nx_extract', return_value='nx_extract'), \
+             mock.patch.object(ba.bi, 'extract', side_effect=fake_extract):
+            with self.assertRaises(Stop):
+                ba.main([str(nsp_dir), '-k', str(keys), '--game-apk', '--progress', 'off'])
+        self.assertEqual(seen, [('v131072', base_nsp, upd_nsp)])
+
 
 class Setup(unittest.TestCase):   # --setup (dm/android/tools/host_setup.py): what --check finds missing, installed where the script looks; nothing is downloaded here
     def setUp(self):
