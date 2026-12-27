@@ -59,6 +59,8 @@ LETTER_FONTS = ['/System/Library/Fonts/Supplemental/Arial Rounded Bold.ttf', r'C
 # It must be a hinted TrueType font. Android's own Roboto has no TrueType hinting, and Super Smash Bros. Ultimate crashed at boot on it (main+0x7caa0); Roboto with empty
 # cvt / fpgm / prep tables crashed too, while Arial stripped of everything but its hinting booted. The iPhone build copies Arial Unicode the same way (build_ipa.sh)
 STANDARD_FONTS = ['/System/Library/Fonts/Supplemental/Arial Unicode.ttf', '/System/Library/Fonts/Supplemental/Arial.ttf', r'C:\Windows\Fonts\arialuni.ttf',
+                  r'C:\Windows\Fonts\msyh.ttc', r'C:\Windows\Fonts\msjh.ttc', r'C:\Windows\Fonts\Deng.ttf', r'C:\Windows\Fonts\simhei.ttf',
+                  r'C:\Windows\Fonts\simsun.ttc', r'C:\Windows\Fonts\YuGothR.ttc', r'C:\Windows\Fonts\malgun.ttf',
                   r'C:\Windows\Fonts\arial.ttf', '/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf', '/usr/share/fonts/TTF/DejaVuSans.ttf',
                   '/usr/share/fonts/dejavu/DejaVuSans.ttf', '/usr/share/fonts/dejavu-sans-fonts/DejaVuSans.ttf',
                   '/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf', '/usr/share/fonts/liberation-sans-fonts/LiberationSans-Regular.ttf',
@@ -262,14 +264,52 @@ def button_font(work, logs, env):   # the Nintendo extension shared font's stand
     return font
 
 
-def hinted(path):   # a TrueType font with hinting programs (STANDARD_FONTS)
+CJK_PROBE_CODEPOINTS = (0x4E2D, 0x6587, 0x5B9D, 0x53EF)   # common CJK Unified Ideographs
+
+
+def _inspect_ttf(path):   # -> (is_hinted, has_cjk) for a standalone .ttf or face 0 of a TrueType Collection (.ttc)
     try:
-        from fontTools.ttLib import TTFont
-        f = TTFont(path, lazy=True); return 'glyf' in f and 'fpgm' in f and 'prep' in f
-    except Exception: return False
+        from fontTools.ttLib import TTCollection, TTFont
+        p = Path(path)
+        if p.suffix.lower() == '.ttc':
+            ttc = TTCollection(p, lazy=True)
+            try:
+                if not ttc.fonts: return False, False
+                f = ttc.fonts[0]
+                ok_hint = 'glyf' in f and 'fpgm' in f and 'prep' in f
+                cm = f.getBestCmap() or {}
+                return ok_hint, all(cp in cm for cp in CJK_PROBE_CODEPOINTS)
+            finally:
+                for font in ttc.fonts: font.close()
+        with TTFont(p, lazy=True) as f:
+            ok_hint = 'glyf' in f and 'fpgm' in f and 'prep' in f
+            cm = f.getBestCmap() or {}
+            return ok_hint, all(cp in cm for cp in CJK_PROBE_CODEPOINTS)
+    except Exception: return False, False
 
 
-def standard_font(font):   # <font>/standard.ttf: a hinted TrueType font; without one the device falls back to its own Roboto, on which some games crash
+def hinted(path):   # a TrueType font with hinting programs (STANDARD_FONTS; supports .ttf and face 0 of .ttc)
+    return _inspect_ttf(path)[0]
+
+
+def _extract_ttc_face0(src, dst):   # extract face 0 from a TrueType Collection (.ttc) into a standalone hinted .ttf
+    from fontTools.ttLib import TTCollection
+    tmp = dst.with_name(f'.{dst.name}.{os.getpid()}.tmp')
+    ttc = TTCollection(src)
+    try:
+        if not ttc.fonts: raise ValueError(f'empty TrueType collection: {src}')
+        ttc.fonts[0].save(tmp)
+    finally:
+        for font in ttc.fonts: font.close()
+    try:
+        if not hinted(tmp): raise ValueError(f'extracted font lacks TrueType hinting: {src}')
+        os.replace(tmp, dst)
+    except Exception:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
+def standard_font(font):   # <font>/standard.ttf: a hinted TrueType font (preferring CJK coverage on Windows); without one the device falls back to its own Roboto, on which some games crash
     dst = font / 'standard.ttf'
     named = os.environ.get('STD_FONT')
     cands = [named] if named else [f for f in STANDARD_FONTS if Path(f).is_file()]
@@ -279,7 +319,16 @@ def standard_font(font):   # <font>/standard.ttf: a hinted TrueType font; withou
         say(f'[RED] no hinted TrueType font for the standard shared font ({"STD_FONT=" + named + " is not one" if named else "none of " + ", ".join(STANDARD_FONTS)}): '
             "the game uses the device's Roboto, on which Super Smash Bros. Ultimate crashes at boot. Set STD_FONT to a hinted .ttf")
         return
-    if not dst.is_file() or dst.stat().st_size != Path(src).stat().st_size: shutil.copyfile(src, dst)
+    src_p = Path(src)
+    if src_p.suffix.lower() == '.ttc':
+        if not named and dst.is_file():
+            dst_hint, dst_cjk = _inspect_ttf(dst)
+            _, src_cjk = _inspect_ttf(src_p)
+            if dst_hint and (dst_cjk or not src_cjk):
+                return
+        _extract_ttc_face0(src_p, dst)
+    elif not dst.is_file() or bool(named) or dst.stat().st_size != src_p.stat().st_size or (_inspect_ttf(src_p)[1] and not _inspect_ttf(dst)[1]):
+        shutil.copyfile(src_p, dst)
 
 
 # A full disk as a tool's log shows it: POSIX's strerror, and Windows' ERROR_DISK_FULL and ERROR_HANDLE_DISK_FULL as .NET (the translator) and Python print them
