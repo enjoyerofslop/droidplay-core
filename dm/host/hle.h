@@ -4,10 +4,17 @@
 #pragma once
 #include "dm.h"
 typedef struct { const char *name; void *fn; } hle_ent;
+#ifdef DM_X64
+#define HLE(mangled, ret, cname, ...)                                                             \
+    static ret cname(__VA_ARGS__);                                                                \
+    __attribute__((constructor(101))) static void hle_reg_##cname(void) { dm_x64_reg_hle(mangled, (void *)cname); } \
+    static ret cname(__VA_ARGS__)
+#else
 #define HLE(mangled, ret, cname, ...)                                                             \
     static ret cname(__VA_ARGS__);                                                                \
     __attribute__((used, section(DM_SECT("swhle")))) static const hle_ent hle_ent_##cname = {mangled, (void *)cname}; \
     static ret cname(__VA_ARGS__)
+#endif
 
 typedef uint32_t Result;   // nn::Result: w0, 0 = success
 #define RES_OK 0u
@@ -36,6 +43,14 @@ extern __thread uint64_t dm_clock_reads;   // the calling thread's guest reads o
 // Used only for the service-layer nn:: (service clients of fs/oe/aoc/pctl...); the SDK's libc++ and nn::os internals do not go into this table.
 // Every entry must state the reason for the takeover; an entry in the table that no module references makes loading report a failure and abort (a wrong list must fail loudly).
 typedef struct { const char *name; void *fn; const char *why; } hle_force_ent;
+#ifdef DM_X64
+#define DM_X64_HLE_FORCE_IMPL(mangled, why, ret, cname, ...)                                       \
+    static ret cname(__VA_ARGS__);                                                                \
+    __attribute__((constructor(101))) static void hle_freg_##cname(void) { dm_x64_reg_force(mangled, (void *)cname, why); } \
+    static ret cname(__VA_ARGS__)
+#define HLE_FORCE(mangled, why, ret, cname, ...) DM_X64_HLE_FORCE_IMPL(mangled, why, ret, cname, __VA_ARGS__)
+#define HLE_FORCE_BIG(mangled, why, ret, cname, ...) DM_X64_HLE_FORCE_IMPL(mangled, why, ret, cname, __VA_ARGS__)
+#else
 #define HLE_FORCE(mangled, why, ret, cname, ...)                                                   \
     static ret cname(__VA_ARGS__);                                                                \
     __attribute__((used, section(DM_SECT("swforce")))) static const hle_force_ent hle_force_##cname = {mangled, (void *)cname, why}; \
@@ -56,6 +71,7 @@ typedef struct { const char *name; void *fn; const char *why; } hle_force_ent;
     __asm__(DM_BIGSTACK_STUB(#cname));                                                           \
     __attribute__((used, section(DM_SECT("swforce")))) static const hle_force_ent hle_force_##cname = {mangled, (void *)(uintptr_t)cname##_bs, why}; \
     static ret cname(__VA_ARGS__)
+#endif
 // The game's call site inside a HLE_FORCE_BIG implementation: pass __builtin_return_address(0), which after a stack switch is the entry's own (hle_bigstack.c)
 void *dm_bigstack_caller(void *ra);
 

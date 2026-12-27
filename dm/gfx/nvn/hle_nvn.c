@@ -72,6 +72,17 @@ uint64_t nvn_unimpl_c(nvn_slot_t *slot, uint64_t x0, uint64_t x1, uint64_t x2) {
 }
 
 typedef struct { const char *name; void *fn; } nvn_impl;
+#ifdef DM_X64
+#define NVN(name, ret, ...)                                                                       \
+    static ret h_##name(__VA_ARGS__);                                                             \
+    static const NVNT_##name chk_##name __attribute__((unused)) = h_##name;                       \
+    __attribute__((constructor(101))) static void nvn_reg_##name(void) { dm_x64_reg_nvn(#name, (void *)h_##name); } \
+    static ret h_##name(__VA_ARGS__)
+#define NVN_NOPROTO(name, ret, ...)                                                               \
+    static ret h_##name(__VA_ARGS__);                                                             \
+    __attribute__((constructor(101))) static void nvn_reg_##name(void) { dm_x64_reg_nvn(#name, (void *)h_##name); } \
+    static ret h_##name(__VA_ARGS__)
+#else
 #define NVN(name, ret, ...)                                                                       \
     static ret h_##name(__VA_ARGS__);                                                             \
     static const NVNT_##name chk_##name __attribute__((unused)) = h_##name;                       \
@@ -82,6 +93,7 @@ typedef struct { const char *name; void *fn; } nvn_impl;
     static ret h_##name(__VA_ARGS__);                                                             \
     __attribute__((used, section(DM_SECT("swnvn")))) static const nvn_impl e_##name = {#name, (void *)h_##name}; \
     static ret h_##name(__VA_ARGS__)
+#endif
 
 static int g_log;
 static pthread_mutex_t g_sub_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -1095,7 +1107,11 @@ static uint8_t *cmd_alloc_keep(cmd_t *o, uint32_t size, uint32_t keep) {
         if (cs_on()) { pthread_mutex_lock(&g_cs_mu); g_cs.cbs++; pthread_mutex_unlock(&g_cs_mu); }
         { static int cblog = -1; if (cblog < 0) cblog = getenv("DM_NVN_CBLOG") != NULL; static uint64_t ncb;
           if (cblog && (++ncb <= 40 || ncb % 1000 == 0)) LOG("[nvn] command memory callback #%llu cmd=%p need %u (used in this segment %ld)", (unsigned long long)ncb, (void *)o, size + keep, o->cur && o->end ? (long)(o->cur - (o->end - 1)) : -1L); }
+#ifdef DM_X64
+        dm_x64_call4((const void *)o->cb, (uint64_t)(uintptr_t)o, NVN_COMMAND_BUFFER_MEMORY_EVENT_OUT_OF_COMMAND_MEMORY, size + keep, (uint64_t)(uintptr_t)o->cb_data);
+#else
         o->cb((NVNcommandBuffer *)o, NVN_COMMAND_BUFFER_MEMORY_EVENT_OUT_OF_COMMAND_MEMORY, size + keep, o->cb_data);
+#endif
     }
     if (cs_on()) { pthread_mutex_lock(&g_cs_mu); g_cs.bytes += size; g_cs.recs++; pthread_mutex_unlock(&g_cs_mu); }
     uint8_t *p = o->cur; o->cur += size; o->used += size; put_hdr(p, 0, size);

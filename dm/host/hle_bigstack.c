@@ -38,6 +38,12 @@ uintptr_t dm_bigstack_top(uintptr_t sp) {
     return (uintptr_t)top;
 }
 
+#ifdef DM_X64
+void *dm_bigstack_caller(void *ra) {
+    uint64_t lr = dm_x64_current_lr();
+    return lr ? (void *)(uintptr_t)lr : ra;
+}
+#else
 // x16 = implementation. Frame (on the original stack, 0xa0 bytes): +0x00 x0-x8, x16, +0x50 d0-d7, +0x90 x29 / x30. After the switch the original sp and the game's return address are stored at the new stack top; the sp is restored when the implementation returns
 __asm__(
     ".text\n"
@@ -95,3 +101,4 @@ void *dm_bigstack_caller(void *ra) {
     void **top = ra == (void *)dm_bigstack_ret ? pthread_getspecific(g_bs_key) : NULL;   // set: a switch happened on this thread
     return top ? top[-1] : ra;
 }
+#endif

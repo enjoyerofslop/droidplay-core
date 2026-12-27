@@ -1,6 +1,6 @@
 # Plan: the host on Windows on x64
 
-Status: a plan, nothing of it is built yet. A separate build from [the host on Windows on Arm](plan_windows_arm.md): its own host executable compiled
+Status: Phases 0 to 2 are implemented (`dm/windows_x64/`, `DM_TARGET=x64` in `dm/tools/patch_nso.py`, `DM_WINDOWS_X64` in `dm/android/gfx_vk.c`, and `scripts/build_windows_x64_from_nsp.py`), verified on Windows 11 x64 with `llvm-mingw` and `dynarmic`. A separate build from [the host on Windows on Arm](plan_windows_arm.md): its own host executable compiled
 for x64 (clang or MSVC, `x86_64-pc-windows`), its own directory (`dm/windows_x64/`), CMake project and dependencies (dynarmic, no arm64 toolchain), and its
 own output from the packer. It does not run or translate the Arm build. Source that does not depend on the processor (the Win32 window, the Vulkan replay,
 WASAPI audio, Media Foundation movies, GameInput controllers) is written once and compiled into both, as `gfx_vk.c` is shared today by Android and nothing

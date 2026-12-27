@@ -213,8 +213,8 @@ static Result mount_ex(const char *name, const char *dir, int ro, int txn) {
         g_mnt[g_nmnt].txn_root = g_mnt[k].txn_root;
     } else if (txn) {
         char work[1100], neu[1100]; snprintf(work, sizeof work, "%s.work", dir); snprintf(neu, sizeof neu, "%s.new", dir);
-#ifdef __ANDROID__
-        dm_android_swap_recover(dir); dm_android_swap_recover(work);   // a swap of plain renames (plat_android.c: sdcardfs has no RENAME_EXCHANGE) that a kill cut short
+#if defined(__ANDROID__) || defined(DM_WINDOWS_X64)
+        dm_android_swap_recover(dir); dm_android_swap_recover(work);   // a swap of plain renames (plat_android.c / plat_windows.c) that a kill cut short
 #endif
         mkdir(dir, 0755);
         save_old_names(dir, dir);   // after the cloud's save came in (it may hold such names too), and under the locks the cloud sender's clone takes (dm_fs_clone_committed)
@@ -560,10 +560,18 @@ static void romfs_tables(const char *dir, size_t *ndir, size_t *dbytes, size_t *
     while ((e = readdir(d))) {
         if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..") || !guest_name(dir, e->d_name, g, sizeof g)) continue;
         size_t name = (strlen(g) + 3) & ~(size_t)3;
+#ifdef _WIN32
+        struct stat st; int isdir = snprintf(hp, sizeof hp, "%s/%s", dir, e->d_name) < (int)sizeof hp && !stat(hp, &st) && S_ISDIR(st.st_mode);
+        if (isdir) {
+            ++*ndir; *dbytes += 0x18 + name;
+            if (depth < 64) romfs_tables(hp, ndir, dbytes, nfile, fbytes, depth + 1);
+        } else { ++*nfile; *fbytes += 0x20 + name; }
+#else
         if (e->d_type == DT_DIR) {
             ++*ndir; *dbytes += 0x18 + name;
             if (depth < 64 && snprintf(hp, sizeof hp, "%s/%s", dir, e->d_name) < (int)sizeof hp) romfs_tables(hp, ndir, dbytes, nfile, fbytes, depth + 1);
         } else { ++*nfile; *fbytes += 0x20 + name; }
+#endif
     }
     closedir(d);
 }
@@ -828,11 +836,17 @@ HLE_FORCE("_ZN2nn2fs14CommitSaveDataEPKc", "fsp-srv; same as Commit (SDK 11's ol
 HLE_FORCE("_ZN2nn2fs7UnmountEPKc", "fsp-srv; host mounts are permanent, a no-op, but an add-on content mount releases its name; a mount in the SDK's own table (RAM disk) is released there", void, h_fs_Unmount, const char *name) {
     if (!name) return;
     if (host_mounted(name)) { aoc_release(name); return; }
-    int (*sdk_is_mounted)(const char *) = guest_sym("_ZN2nn2fs9IsMountedEPKc");
-    void (*sdk_unmount)(const char *) = guest_sym("_ZN2nn2fs7UnmountEPKc");
-    if (!sdk_is_mounted || !sdk_unmount || !sdk_is_mounted(name)) return;
+    void *sdk_is_mounted = guest_sym("_ZN2nn2fs9IsMountedEPKc");
+    void *sdk_unmount = guest_sym("_ZN2nn2fs7UnmountEPKc");
+#ifdef DM_X64
+    if (!sdk_is_mounted || !sdk_unmount || !(dm_x64_call1(sdk_is_mounted, (uint64_t)(uintptr_t)name) & 0xff)) return;
     LOG("fs unmount %s: in the SDK's own mount table, released there", name);
-    sdk_unmount(name);
+    dm_x64_call1(sdk_unmount, (uint64_t)(uintptr_t)name);
+#else
+    if (!sdk_is_mounted || !sdk_unmount || !((int (*)(const char *))sdk_is_mounted)(name)) return;
+    LOG("fs unmount %s: in the SDK's own mount table, released there", name);
+    ((void (*)(const char *))sdk_unmount)(name);
+#endif
 }
 
 // ---------- Files ----------
@@ -1118,13 +1132,21 @@ HLE_FORCE("_ZN2nn2fs13ReadDirectoryEPlPNS0_14DirectoryEntryENS0_15DirectoryHandl
     if (!hh) { *count = 0; return RES_FAIL; }
     PATH_LOCK(); dirh_t *h = (dirh_t *)hh; int64_t n = 0; struct dirent *e;
     if (h->snap) { while (n < max && h->psnap < h->nsnap) { DirectoryEntry *src = &h->snap[h->psnap++]; if (!(h->mode & (src->type == ENT_DIR ? DIRMODE_DIR : DIRMODE_FILE))) continue; ents[n++] = *src; } *count = n; return RES_OK; }
+#ifndef _WIN32
     int dfd = dirfd(h->d);
+#endif
     while (n < max && (e = readdir(h->d))) {
         if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
         // a directory's type comes from d_type without stat; files need a size, taken with fstatat relative to the directory fd (following links, like the old stat)
         struct stat st; int isdir;
+#ifdef _WIN32
+        char fp[1280];
+        if (snprintf(fp, sizeof fp, "%s/%s", h->path, e->d_name) >= (int)sizeof fp || stat(fp, &st)) continue;
+        isdir = S_ISDIR(st.st_mode);
+#else
         if (e->d_type == DT_DIR) isdir = 1;
         else { if (fstatat(dfd, e->d_name, &st, 0)) continue; isdir = S_ISDIR(st.st_mode); }
+#endif
         if (!(h->mode & (isdir ? DIRMODE_DIR : DIRMODE_FILE))) continue;
         DirectoryEntry *o = &ents[n++]; memset(o, 0, sizeof *o);
         if (!guest_name(h->path, e->d_name, o->name, sizeof o->name)) { char c[1280]; snprintf(c, sizeof c, "%s/%s", h->path, e->d_name); *count = n - 1; return err_res("directory name", c); }

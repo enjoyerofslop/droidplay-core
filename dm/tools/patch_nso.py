@@ -492,6 +492,13 @@ def site_obs(off, oid, word):
     assert ins.mnemonic not in ('adr', 'adrp', 'b', 'bl', 'br', 'blr', 'ret', 'cbz', 'cbnz', 'tbz', 'tbnz') and not ins.mnemonic.startswith('b.') \
         and not (ins.mnemonic.startswith('ldr') and '[' not in ins.op_str) and not has18(ins), f'observation gate original instruction cannot be relocated {off:#x} {ins.mnemonic} {ins.op_str}'
     start = here()
+    if nso_asm.TARGET == 'x64':
+        emit(nso_asm.SVC(0x3FFE))
+        ret = here()
+        emit(word)
+        emit(B(here(), off + 4))
+        gates.append((ret, 'obs', oid, off))
+        return start
     emit(STP_PRE(29, 30, 31, -16))
     emit_gate_call()
     emit(BLR(30))
@@ -736,7 +743,7 @@ def in_parallel(fn, jobs):
     start first). So SIGTERM stays blocked across the fork, which keeps it pending in the kernel, until a worker has the default action back and that action can end it.
     In this process it acts only while waiting for the results: the handler's sys.exit raised during the pool's teardown could stop a terminate halfway and leave workers behind, or be discarded
     in a destructor."""
-    if WORKERS < 2 or len(jobs) < 2:
+    if WORKERS < 2 or len(jobs) < 2 or not hasattr(signal, 'pthread_sigmask') or 'fork' not in multiprocessing.get_all_start_methods():
         return [fn(*job) for job in jobs]
     def worker_signals():
         signal.signal(signal.SIGTERM, signal.SIG_DFL)
@@ -764,7 +771,7 @@ def find_x18_words():
         words |= found
     return words
 
-x18 = find_x18_words()
+x18 = set() if nso_asm.TARGET == 'x64' else find_x18_words()
 kinds = {}
 # Spin wait candidates (see "Spin waits" below): backward direct branches (b, b.cond, cbz / cbnz, tbz / tbnz) at most SPIN_WIN bytes back, by target
 SPIN_WIN, SPIN_TOPS = 512, {0x16, 0x17, 0x54, 0x34, 0x35, 0xB4, 0xB5, 0x36, 0x37, 0xB6, 0xB7}
@@ -778,6 +785,13 @@ for o in (o for s, e in CODE_RANGES for o in range(s, e, 4)):
         elif t == 0x54: d = (((w >> 5) & 0x7FFFF) - (1 << 19)) * 4 if w & 0x800000 and not w & 0x10 else 4
         else: d = (((w >> 5) & 0x7FFFF) - (1 << 19)) * 4 if w & 0x800000 else 4
         if -SPIN_WIN <= d <= 0: spin_cand.setdefault(o + d, []).append(o)
+    if nso_asm.TARGET == 'x64':
+        # dynarmic handles x18, tpidr_el0, tpidrro_el0, svc, cntpct_el0, and ctr_el0 natively;
+        # rewrite mrs xN, cntvct_el0 in-place to mrs xN, cntpct_el0 so dynarmic reads GetCNTPCT().
+        if w & 0xFFFFFFE0 == 0xD53BE040:
+            struct.pack_into('<I', IMG, o, 0xD53BE020 | (w & 31))
+            stat('cntvct')
+        continue
     if w & 0xFFE0001F == 0xD4000001: kinds[o] = ('svc', (w >> 5) & 0xFFFF); continue
     if w & 0xFFFFFFE0 == 0xD53BD040: kinds[o] = ('tpidr_r', None); continue
     if w & 0xFFFFFFE0 == 0xD51BD040: kinds[o] = ('tpidr_w', None); continue
@@ -1883,7 +1897,10 @@ def spin_emit(g):
             ft = a + 4 * (len(n['ins']) - n.get('pre', 0))
             if not (i + 1 < len(R) and R[i + 1] == ft): fixes.append((len(patch), None, ft)); emit(0)   # the next instruction is not the next one copied
     pause = here()
-    emit(STP_PRE(29, 30, 31, -16)); emit_gate_call(); emit(BLR(30)); ret = here(); emit(LDP_POST(29, 30, 31, 16))
+    if nso_asm.TARGET == 'x64':
+        emit(nso_asm.SVC(0x3FFE)); ret = here()
+    else:
+        emit(STP_PRE(29, 30, 31, -16)); emit_gate_call(); emit(BLR(30)); ret = here(); emit(LDP_POST(29, 30, 31, 16))
     gates.append((ret, 'spin', 0, T)); emit(B(here(), cpy[T]))
     def out(t):   # an exit taken by a conditional branch: through a b next to the copy
         if t not in tramp: tramp[t] = here(); emit(B(here(), t))

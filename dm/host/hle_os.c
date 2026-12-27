@@ -147,7 +147,11 @@ HLE_FORCE("getenv", "the game profile's game_env answers its names; the SDK's ow
     size_t n = name ? strlen(name) : 0;
     for (const char *const *p = game_env(); n && *p; p++) if (!strncmp(*p, name, n) && (*p)[n] == '=') return (char *)*p + n + 1;
     if (!orig && !(orig = guest_sym("getenv"))) return NULL;
+#ifdef DM_X64
+    return (char *)(uintptr_t)dm_x64_call1((const void *)orig, (uint64_t)(uintptr_t)name);
+#else
     return orig(name);
+#endif
 }
 
 // ---------- nn::mem::StandardAllocator::Allocate(size): Vanillaware's large blocks aligned to 64 KB (profile key alloc_big_align) ----------
@@ -171,5 +175,11 @@ static void sa_init(void) {
 }
 HLE_FORCE("_ZN2nn3mem17StandardAllocator8AllocateEm", "passed straight to the SDK; with the profile's alloc_big_align (13 Sentinels, Unicorn Overlord) allocations ≥ 64 KB are 64 KB aligned (memory pool start)", void *, h_mem_SAAllocate, void *self, size_t size) {
     pthread_once(&g_sa_once, sa_init);
+#ifdef DM_X64
+    return (void *)(uintptr_t)(g_sa_big_align && size >= 0x10000
+        ? dm_x64_call3((const void *)g_sa_alloc_al, (uint64_t)(uintptr_t)self, (uint64_t)size, 0x10000)
+        : dm_x64_call2((const void *)g_sa_alloc, (uint64_t)(uintptr_t)self, (uint64_t)size));
+#else
     return g_sa_big_align && size >= 0x10000 ? g_sa_alloc_al(self, size, 0x10000) : g_sa_alloc(self, size);
+#endif
 }

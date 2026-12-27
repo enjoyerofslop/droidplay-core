@@ -36,7 +36,15 @@ int dm_glslc_gpu_code(int *major, int *minor) {
         typedef struct { uint32_t w[16]; } glslc_version_t;
         glslc_version_t (*get)(void) = (glslc_version_t (*)(void))guest_sym("glslcGetVersion");
         v[0] = v[1] = 0;
-        if (get) { glslc_version_t r = get(); v[0] = (int)r.w[2]; v[1] = (int)r.w[3]; LOG("glslc: GLSLC API %u.%u, GPU code version %d.%d", r.w[0], r.w[1], v[0], v[1]); }
+        if (get) {
+            glslc_version_t r = {0};
+#ifdef DM_X64
+            dm_x64_call_x8((const void *)get, &r, NULL, 0);
+#else
+            r = get();
+#endif
+            v[0] = (int)r.w[2]; v[1] = (int)r.w[3]; LOG("glslc: GLSLC API %u.%u, GPU code version %d.%d", r.w[0], r.w[1], v[0], v[1]);
+        }
     }
     *major = v[0]; *minor = v[1];
     return v[0] > 0;
@@ -45,7 +53,11 @@ int dm_glslc_gpu_code(int *major, int *minor) {
 HLE_FORCE("glslcCompile", "run-time GLSL compile (the game's own GLSLC compiles as usual; with DM_GLSLC_CAPTURE the outputs are saved to disk for offline translation)", uint8_t, h_glslc_Compile, void *obj) {
     static uint8_t (*orig)(void *);
     if (!orig && !(orig = guest_sym("glslcCompile"))) die("glslcCompile missing");
+#ifdef DM_X64
+    uint8_t ok = (uint8_t)dm_x64_call1((const void *)orig, (uint64_t)(uintptr_t)obj);
+#else
     uint8_t ok = orig(obj);
+#endif
     if (ok) capture(obj);
     return ok;
 }

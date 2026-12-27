@@ -22,25 +22,53 @@ void *dm_guest_thread_spawn(void (*fn)(void *), void *arg, int prio, size_t stac
     // CreateThread borrows this range through MapMemory. Host malloc has no
     // guest backing/state (the audio worker failed here in Tears of the Kingdom).
     // Use SDK malloc, retaining the raw pointer until DestroyThread copies back.
+#ifdef DM_X64
+    t->stack_alloc = (void *)(uintptr_t)dm_x64_call1(need("malloc"), (uint64_t)(stack_size + 0xfff));
+    if (!t->stack_alloc) die("host guest thread: stack allocation failed");
+    void *stack = (void *)(((uintptr_t)t->stack_alloc + 0xfff) & ~(uintptr_t)0xfff);
+    void *entry_guest = (void *)(uintptr_t)dm_x64_bridge_for_host("dm_spawn_tramp", (void *)fn);
+    int rc = (int)dm_x64_call6(need("_ZN2nn2os12CreateThreadEPNS0_10ThreadTypeEPFvPvES3_S3_mi"),
+        (uint64_t)(uintptr_t)t->tt, (uint64_t)(uintptr_t)entry_guest, (uint64_t)(uintptr_t)arg,
+        (uint64_t)(uintptr_t)stack, (uint64_t)stack_size, (uint64_t)(uint32_t)prio);
+    if (rc) die("host guest thread: CreateThread failed %#x", rc);
+    dm_x64_call1(need("_ZN2nn2os11StartThreadEPNS0_10ThreadTypeE"), (uint64_t)(uintptr_t)t->tt);
+#else
     t->stack_alloc = ((void *(*)(size_t))need("malloc"))(stack_size + 0xfff);
     if (!t->stack_alloc) die("host guest thread: stack allocation failed");
     void *stack = (void *)(((uintptr_t)t->stack_alloc + 0xfff) & ~(uintptr_t)0xfff);
     int rc = ((create_fn)need("_ZN2nn2os12CreateThreadEPNS0_10ThreadTypeEPFvPvES3_S3_mi"))(t->tt, fn, arg, stack, stack_size, prio);
     if (rc) die("host guest thread: CreateThread failed %#x", rc);
     ((tt_fn)need("_ZN2nn2os11StartThreadEPNS0_10ThreadTypeE"))(t->tt);
+#endif
     return t;
 }
 void dm_guest_thread_join(void *tt) {
+#ifdef DM_X64
+    dm_x64_call1(need("_ZN2nn2os10WaitThreadEPNS0_10ThreadTypeE"), (uint64_t)(uintptr_t)tt);
+    dm_x64_call1(need("_ZN2nn2os13DestroyThreadEPNS0_10ThreadTypeE"), (uint64_t)(uintptr_t)tt);
+    host_thread *t = tt;
+    dm_x64_call1(need("free"), (uint64_t)(uintptr_t)t->stack_alloc);
+#else
     ((tt_fn)need("_ZN2nn2os10WaitThreadEPNS0_10ThreadTypeE"))(tt);
     ((tt_fn)need("_ZN2nn2os13DestroyThreadEPNS0_10ThreadTypeE"))(tt);
     host_thread *t = tt;
     ((void (*)(void *))need("free"))(t->stack_alloc);
+#endif
     free(t);
 }
 
 static struct { int malloc_ok, lock_owned, handle; } g_st;
 static void selftest_body(void *arg) {
     (void)arg;
+#ifdef DM_X64
+    void *p = (void *)(uintptr_t)dm_x64_call1(need("malloc"), 4096);
+    if (p) { memset(p, 0x5a, 4096); dm_x64_call1(need("free"), (uint64_t)(uintptr_t)p); g_st.malloc_ok = 1; }
+    uint8_t mtx[0x40] __attribute__((aligned(16))) = {0};
+    dm_x64_call3(need("_ZN2nn2os15InitializeMutexEPNS0_9MutexTypeEbi"), (uint64_t)(uintptr_t)mtx, 0, 0);
+    dm_x64_call1(need("_ZN2nn2os9LockMutexEPNS0_9MutexTypeE"), (uint64_t)(uintptr_t)mtx);
+    g_st.lock_owned = (int)(dm_x64_call1(need("_ZN2nn2os28IsMutexLockedByCurrentThreadEPKNS0_9MutexTypeE"), (uint64_t)(uintptr_t)mtx) & 1);
+    dm_x64_call1(need("_ZN2nn2os11UnlockMutexEPNS0_9MutexTypeE"), (uint64_t)(uintptr_t)mtx);
+#else
     void *(*gmalloc)(size_t) = need("malloc"); void (*gfree)(void *) = need("free");
     void *p = gmalloc(4096); if (p) { memset(p, 0x5a, 4096); gfree(p); g_st.malloc_ok = 1; }
     uint8_t mtx[0x40] __attribute__((aligned(16))) = {0};           // nn::os::MutexType (0x20 bytes, with headroom)
@@ -48,6 +76,7 @@ static void selftest_body(void *arg) {
     ((void (*)(void *))need("_ZN2nn2os9LockMutexEPNS0_9MutexTypeE"))(mtx);
     g_st.lock_owned = ((int (*)(const void *))need("_ZN2nn2os28IsMutexLockedByCurrentThreadEPKNS0_9MutexTypeE"))(mtx) & 1;
     ((void (*)(void *))need("_ZN2nn2os11UnlockMutexEPNS0_9MutexTypeE"))(mtx);
+#endif
     uint32_t thr_cur_handle(void); g_st.handle = (int)thr_cur_handle();
 }
 static void park_body(void *arg) { (void)arg; for (;;) sleep(3600); }   // resident (=2): simulates the pre-decode thread staying alive for the whole run, occupying the handle
