@@ -428,7 +428,8 @@ class Cartridges(unittest.TestCase):   # a cartridge with several games (Batman:
              mock.patch.object(ba, 'scan', return_value=(nsp_dir, 0x0100A3501946E000, raw_fam, None)), \
              mock.patch.object(ba.bi, 'decompress_nsz', return_value=nsp_fam), \
              mock.patch.object(ba, 'build_nx_extract', return_value='nx_extract'), \
-             mock.patch.object(ba.bi, 'extract', side_effect=fake_extract):
+             mock.patch.object(ba.bi, 'extract', side_effect=fake_extract), \
+             mock.patch.dict(os.environ, NXNATIVE_JOURNAL='0'):   # Stop leaves main() before the journal closes, and Windows can't delete an open file
             with self.assertRaises(Stop):
                 ba.main([str(nsp_dir), '-k', str(keys), '--game-apk', '--progress', 'off'])
         self.assertEqual(seen, [('v131072', base_nsp, upd_nsp)])
