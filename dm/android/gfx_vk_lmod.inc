@@ -5,10 +5,16 @@
 // a hash of its code (0.005 ms there), until a pipeline needs it: a pipeline is asked for from the identifiers first, with
 // VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT, which the driver's cache serves (2 ms) or answers VK_PIPELINE_COMPILE_REQUIRED (0.02 ms). Only then are
 // its modules made, from the files again through the same rewrites, and the pipeline compiled as before. The SPIR-V is not kept meanwhile (Brilliant Diamond's
-// modules are about 28 KB each). Without the extension, or with DM_VK_MODULE_ID=0 (env.txt), every module is made at once, as before
+// modules are about 28 KB each). With DM_VK_MODULE_ID=0 (env.txt), every module is made at once, as before.
+// Without the extension (the Pixel 9 Pro XL's Mali-G715), a module made at once is kept for good, and the driver keeps its own copy of the code on its malloc heap:
+// Brilliant Diamond makes 8,974 modules by its first frame, and the Pixel's native heap held 706 MB in Eterna City (Android 17's per-app memory limiter counts it
+// against 8 GiB). There (g_lm_lazy) a module is only its path until a pipeline is built: the pipeline's modules are made for that
+// build, from the files through the same rewrites, and destroyed once the pipeline exists, which Vulkan allows. A start-up list or a game's shader warm-up builds
+// many pipelines in a row over a few shared vertex shaders, so the last modules made are kept for the next builds that name them (lk_take): DM_VK_MODULE_LAZY=N
+// keeps N idle ones (64 by default; 1 nearly none). DM_VK_MODULE_LAZY=0: every module made at once and kept. A module whose code exists only in memory (lm_gen) is still made at once
 typedef struct { uint32_t set; int n; uint16_t b[SPV_BILIN_MAX]; } lm_bl;   // a fragment shader's samples of these bindings filtered by the shader (spv_bilin.h; n 0: none)
 typedef struct lmod { _Atomic(VkShaderModule) m; uint32_t miss, idn; int alpha, tff; uint64_t e5; lm_bl bl; const spv_bmap *bm; uint8_t id[VK_MAX_SHADER_MODULE_IDENTIFIER_SIZE_EXT]; char path[]; } lmod;   // miss: ps_variant's (0: the file as it is); alpha: spv_alpha.h's test added to the code; tff: 1 the vertex shader wrapped for the fragment-stage capture (spv_tffrag.h), 2 the vertex shader made a fragment shader over points (spv_vsfrag.h), 3 the vertex shader without its memory writes (spv_nostore.h), 4 both 1 and 3; bl: spv_bilin's bindings (gfx_vk_bilin.inc ps_bl_mod)
-static _Atomic uint64_t g_lm_ids, g_lm_hit, g_lm_miss;   // modules known by their identifier; pipelines the driver's cache gave for identifiers; pipelines that needed modules after all
+static _Atomic uint64_t g_lm_ids, g_lm_hit, g_lm_miss, g_lm_tmp, g_lm_reuse;   // modules known by their identifier; pipelines the driver's cache gave for identifiers; pipelines that needed modules after all; g_lm_lazy's modules made for builds, and kept ones a build used again
 static __thread int t_pool_info;   // what spv_pool did to the modules lm_code made since sh_get cleared it
 static __thread int t_harr_info;   // what spv_harr did to them (SPV_HARR_SHRUNK, SPV_HARR_FAIL), the same way
 // The module's code as it is made (to free): the file, a vertex or fragment shader's attribute arrays split (spv_inarr); a fragment shader variant's unwritten inputs made constants (spv_drop_inputs), else the vertex pipeline's
@@ -103,7 +109,8 @@ static VkShaderModule lm_create(const uint32_t *code, size_t nw, const char *wha
     atomic_fetch_add(&g_mod_ns, clock_gettime_nsec_np(CLOCK_MONOTONIC) - t0); atomic_fetch_add(&g_mod_made, 1);
     return m;
 }
-// The module of a .spv file (and a fragment shader's variant): its identifier where the GPU takes identifiers, else made now. NULL: no file, or the driver refused it
+// The module of a .spv file (and a fragment shader's variant): its identifier where the GPU takes identifiers, its path alone with g_lm_lazy, else made now. NULL: no
+// file, or the driver refused it (with identifiers or g_lm_lazy, a refusal shows when a pipeline is built)
 static lmod *lm_new_x(const char *path, uint32_t miss, int alpha, int tff, uint64_t e5, const lm_bl *bl, const spv_bmap *bm, int *b0) {
     size_t n = 0; uint32_t *code = lm_code(path, miss, alpha, tff, e5, bl, bm, 1, b0, &n); if (!code) return NULL;
     size_t pl = strlen(path) + 1; lmod *l = calloc(1, sizeof *l + pl); if (!l) { free(code); return NULL; }
@@ -115,7 +122,7 @@ static lmod *lm_new_x(const char *path, uint32_t miss, int alpha, int tff, uint6
         l->idn = id.identifierSize < sizeof l->id ? id.identifierSize : (uint32_t)sizeof l->id; memcpy(l->id, id.identifier, l->idn);
         if (l->idn) atomic_fetch_add(&g_lm_ids, 1);
     }
-    if (!l->idn) { VkShaderModule m = lm_create(code, n, path); if (!m) { free(code); free(l); return NULL; } atomic_store(&l->m, m); }
+    if (!l->idn && !g_lm_lazy) { VkShaderModule m = lm_create(code, n, path); if (!m) { free(code); free(l); return NULL; } atomic_store(&l->m, m); }
     free(code); return l;
 }
 static lmod *lm_new_e(const char *path, uint32_t miss, int alpha, uint64_t e5, const spv_bmap *bm, int *b0) { return lm_new_x(path, miss, alpha, 0, e5, NULL, bm, b0); }
@@ -135,13 +142,48 @@ static lmod *lm_gen(const uint32_t *code, size_t nw, const char *what) {
     atomic_store(&l->m, m); return l;
 }
 static lmod *lm_new(const char *path, uint32_t miss, const spv_bmap *bm, int *b0) { return lm_new_a(path, miss, 0, bm, b0); }
+static VkShaderModule lm_make(const lmod *l) {   // a new module from its file, through the same rewrites as its first making; VK_NULL_HANDLE: the driver refused it
+    size_t n = 0; uint32_t *code = lm_code(l->path, l->miss, l->alpha, l->tff, l->e5, l->bl.n ? &l->bl : NULL, l->bm, 0, NULL, &n); if (!code) return VK_NULL_HANDLE;
+    VkShaderModule made = lm_create(code, n, l->path); free(code); return made;
+}
 static VkShaderModule lm_module(lmod *l) {   // the module itself, made now when it was its identifier only; VK_NULL_HANDLE: the driver refused it
     VkShaderModule m = atomic_load(&l->m); if (m) return m;
-    size_t n = 0; uint32_t *code = lm_code(l->path, l->miss, l->alpha, l->tff, l->e5, l->bl.n ? &l->bl : NULL, l->bm, 0, NULL, &n); if (!code) return VK_NULL_HANDLE;
-    VkShaderModule made = lm_create(code, n, l->path); free(code); if (!made) return VK_NULL_HANDLE;
+    VkShaderModule made = lm_make(l); if (!made) return VK_NULL_HANDLE;
     VkShaderModule none = VK_NULL_HANDLE;
     if (!atomic_compare_exchange_strong(&l->m, &none, made)) { vkDestroyShaderModule(g_vk.dev, made, NULL); return none; }   // another thread's pipeline made it meanwhile
     return made;
+}
+// g_lm_lazy's modules: made for a build, kept while any build uses them and then while among the last g_lm_lazy idle ones (the table holds a few dozen, scanned)
+typedef struct { const lmod *l; VkShaderModule m; int refs; uint64_t used; } lk_slot;
+static pthread_mutex_t g_lk_mu = PTHREAD_MUTEX_INITIALIZER; static lk_slot *g_lk; static int g_nlk, g_clk; static uint64_t g_lk_tick;
+static VkShaderModule lk_take(const lmod *l) {   // l's module for a build, kept or made now; lk_give when the build is done. VK_NULL_HANDLE: the driver refused it
+    pthread_mutex_lock(&g_lk_mu);
+    for (int i = 0; i < g_nlk; i++) if (g_lk[i].l == l) { g_lk[i].refs++; g_lk[i].used = ++g_lk_tick; VkShaderModule m = g_lk[i].m; pthread_mutex_unlock(&g_lk_mu); atomic_fetch_add(&g_lm_reuse, 1); return m; }
+    pthread_mutex_unlock(&g_lk_mu);
+    VkShaderModule m = lm_make(l); if (!m) return VK_NULL_HANDLE;   // made outside the lock: another thread may make the same one meanwhile, kept twice for a while
+    atomic_fetch_add(&g_lm_tmp, 1);
+    pthread_mutex_lock(&g_lk_mu);
+    if (g_nlk == g_clk) { int c = g_clk ? 2 * g_clk : 64; lk_slot *n = realloc(g_lk, (size_t)c * sizeof *n); if (n) { g_lk = n; g_clk = c; } }
+    if (g_nlk < g_clk) g_lk[g_nlk++] = (lk_slot){.l = l, .m = m, .refs = 1, .used = ++g_lk_tick};   // else not kept: lk_give destroys it
+    pthread_mutex_unlock(&g_lk_mu);
+    return m;
+}
+static void lk_give(VkShaderModule m) {   // a build is done with m: idle past the last g_lm_lazy, the least recently used idle ones are destroyed
+    pthread_mutex_lock(&g_lk_mu);
+    int at = -1, idle = 0; for (int i = 0; i < g_nlk; i++) { if (g_lk[i].m == m) at = i; }
+    if (at < 0) { pthread_mutex_unlock(&g_lk_mu); vkDestroyShaderModule(g_vk.dev, m, NULL); return; }
+    g_lk[at].refs--;
+    for (int i = 0; i < g_nlk; i++) idle += !g_lk[i].refs;
+    while (idle > g_lm_lazy) {
+        int old = -1; for (int i = 0; i < g_nlk; i++) if (!g_lk[i].refs && (old < 0 || g_lk[i].used < g_lk[old].used)) old = i;
+        vkDestroyShaderModule(g_vk.dev, g_lk[old].m, NULL); g_lk[old] = g_lk[--g_nlk]; idle--;
+    }
+    pthread_mutex_unlock(&g_lk_mu);
+}
+static void lk_clear(void) {   // before the device goes (vkb_fallback): every kept module destroyed
+    pthread_mutex_lock(&g_lk_mu);
+    for (int i = 0; i < g_nlk; i++) vkDestroyShaderModule(g_vk.dev, g_lk[i].m, NULL);
+    g_nlk = 0; pthread_mutex_unlock(&g_lk_mu);
 }
 static __thread uint64_t t_lm_big, t_lm_mem;   // the largest pipeline object the driver made in this thread's last lm_pipeline, and all it made (the memory report; gfx_vk_pheavy.inc)
 static void lm_pstats(VkPipeline p, lmod *const *lms, uint32_t ns) {   // DM_VK_PIPE_STATS: the pipeline's statistics, named by its shaders' files
@@ -151,29 +193,33 @@ static void lm_pstats(VkPipeline p, lmod *const *lms, uint32_t ns) {   // DM_VK_
     ps_report(p, w, t_lm_mem, t_lm_big);
 }
 // A graphics (gp) or compute (cp) pipeline whose ns stages st name the modules lms: from the identifiers of those not made yet when the driver's cache has the
-// pipeline, else with the modules made now. Called with or without the replay's lock, as pipe_make and cpipe_get are
+// pipeline, else with the modules made now; with g_lm_lazy, with modules taken for this build (lk_take) and given back after it. Called with or without the replay's
+// lock, as pipe_make and cpipe_get are
 static VkResult lm_pipeline(VkGraphicsPipelineCreateInfo *gp, VkComputePipelineCreateInfo *cp, VkPipelineShaderStageCreateInfo *st, lmod *const *lms, uint32_t ns, VkPipeline *out) {
-    VkPipelineShaderStageModuleIdentifierCreateInfoEXT sid[5]; int byid = 0;
+    VkPipelineShaderStageModuleIdentifierCreateInfoEXT sid[5]; VkShaderModule tmp[5] = {0}; int byid = 0; VkResult pr = VK_ERROR_INITIALIZATION_FAILED;
+    VkPipelineCreateFlags *fl = gp ? &gp->flags : &cp->flags;
     for (uint32_t i = 0; i < ns && i < 5; i++) {
-        st[i].module = atomic_load(&lms[i]->m);
-        if (!st[i].module) { sid[i] = (VkPipelineShaderStageModuleIdentifierCreateInfoEXT){.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_MODULE_IDENTIFIER_CREATE_INFO_EXT,
+        if ((st[i].module = atomic_load(&lms[i]->m))) continue;
+        if (lms[i]->idn) { sid[i] = (VkPipelineShaderStageModuleIdentifierCreateInfoEXT){.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_MODULE_IDENTIFIER_CREATE_INFO_EXT,
                                                                                          .identifierSize = lms[i]->idn, .pIdentifier = lms[i]->id};
-                             st[i].pNext = &sid[i]; byid = 1; }
+                           st[i].pNext = &sid[i]; byid = 1; continue; }
+        if (!(st[i].module = tmp[i] = lk_take(lms[i]))) goto done;   // g_lm_lazy: a module for this build, kept or made now
     }
-    VkPipelineCreateFlags *fl = gp ? &gp->flags : &cp->flags; VkResult pr;
     if (g_ps_on) *fl |= ps_flags();   // DM_VK_PIPE_STATS
     t_mr_pipe = t_mr_pipe_big = 0;   // what the driver makes for it on this thread (the memory report's callback, when asked for)
     if (byid) {
         *fl |= VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT_EXT;
         pr = gp ? vkCreateGraphicsPipelines(g_vk.dev, pcache(), 1, gp, NULL, out) : vkCreateComputePipelines(g_vk.dev, pcache(), 1, cp, NULL, out);
         *fl &= ~(VkPipelineCreateFlags)VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT_EXT;
-        if (pr == VK_SUCCESS) { atomic_fetch_add(&g_lm_hit, 1); t_lm_big = t_mr_pipe_big; t_lm_mem = t_mr_pipe; lm_pstats(*out, lms, ns); return pr; }
+        if (pr == VK_SUCCESS) { atomic_fetch_add(&g_lm_hit, 1); t_lm_big = t_mr_pipe_big; t_lm_mem = t_mr_pipe; lm_pstats(*out, lms, ns); goto done; }
         // VK_PIPELINE_COMPILE_REQUIRED, the cache's answer for a pipeline it does not have (any other answer is taken as that too): the modules, then a compile
-        atomic_fetch_add(&g_lm_miss, 1); *out = VK_NULL_HANDLE;
-        for (uint32_t i = 0; i < ns && i < 5; i++) if (!st[i].module) { st[i].pNext = NULL; if (!(st[i].module = lm_module(lms[i]))) return VK_ERROR_INITIALIZATION_FAILED; }
+        atomic_fetch_add(&g_lm_miss, 1); *out = VK_NULL_HANDLE; pr = VK_ERROR_INITIALIZATION_FAILED;
+        for (uint32_t i = 0; i < ns && i < 5; i++) if (!st[i].module) { st[i].pNext = NULL; if (!(st[i].module = lm_module(lms[i]))) goto done; }
     }
     pr = gp ? vkCreateGraphicsPipelines(g_vk.dev, pcache(), 1, gp, NULL, out) : vkCreateComputePipelines(g_vk.dev, pcache(), 1, cp, NULL, out);
     t_lm_big = t_mr_pipe_big; t_lm_mem = t_mr_pipe;
     if (pr == VK_SUCCESS) lm_pstats(*out, lms, ns);
+done:
+    for (uint32_t i = 0; i < ns && i < 5; i++) if (tmp[i]) { lk_give(tmp[i]); st[i].module = VK_NULL_HANDLE; }   // the pipeline needs them no more
     return pr;
 }
